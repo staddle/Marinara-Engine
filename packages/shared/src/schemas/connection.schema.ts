@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  AUDIO_GENERATION_SOURCES,
   DECISION_SOURCES,
   GENERATIVE_AUDIO_SOURCES,
   IMAGE_GENERATION_QUALITIES,
@@ -35,7 +36,7 @@ export const apiProviderSchema = z.enum([
   "decision",
 ]);
 
-export const audioGenerationSourceSchema = z.enum(["openai", "elevenlabs", "pockettts", "xai"]);
+export const audioGenerationSourceSchema = z.enum(AUDIO_GENERATION_SOURCES);
 export const generativeAudioSourceSchema = z.enum(GENERATIVE_AUDIO_SOURCES);
 
 const audioGenerationEndpointSchema = z

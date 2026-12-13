@@ -7,9 +7,13 @@ import {
   ttsRequestCacheKey,
 } from "./tts-audio-cache";
 import { SILENT_AUDIO_DATA_URI } from "./silent-audio";
+import { streamPcmChunk, TTSPcmStreamPlayer } from "./tts-pcm-stream-player";
 import { translate } from "../localization/i18n";
 
 export type TTSState = "idle" | "loading" | "playing" | "paused" | "blocked" | "error";
+
+/** Cap on merged provider-streamed request text; POST /api/tts/speak accepts at most 4096 chars. */
+const MAX_COALESCED_STREAM_CHARS = 2000;
 
 type StateListener = (state: TTSState, activeId: string | null) => void;
 
@@ -48,6 +52,8 @@ export interface TTSSpeakRequest {
   cacheKey?: string;
   cacheAliases?: string[];
   activeId?: string | null;
+  /** SGLang-Omni only: play via progressive PCM streaming instead of a single buffered clip. */
+  streamProviderSynthesis?: boolean;
 }
 
 export interface TTSSpeakSequenceOptions extends Pick<
@@ -116,6 +122,15 @@ export interface TTSPlayback {
   readonly text: string;
 }
 
+export interface TTSStreamingSequenceHandle {
+  /** Queue newly-available request(s) for playback, in order. */
+  push(requests: TTSSpeakRequest[]): void;
+  /** Signal that no more requests will be pushed; playback finishes normally once the queue drains. */
+  finish(): void;
+  /** Stop playback and drop any unplayed queued requests immediately. */
+  abort(): void;
+}
+
 function clampPlaybackVolume(volume: number | undefined): number {
   if (typeof volume !== "number" || !Number.isFinite(volume)) return 1;
   return Math.max(0, Math.min(1, volume));
@@ -146,6 +161,29 @@ function waitForBlobWithAbort(promise: Promise<Blob>, signal?: AbortSignal): Pro
 
 function playbackAbortError(): DOMException {
   return new DOMException("TTS playback aborted", "AbortError");
+}
+
+export async function readTTSApiError(res: Response): Promise<string> {
+  const fallback = `TTS request failed (${res.status})`;
+  const raw = await res.text().catch(() => "");
+  if (!raw.trim()) return fallback;
+
+  try {
+    const data = JSON.parse(raw) as Record<string, unknown>;
+    // A timeout says where its limit is set: these settings, or the audio connection that was used.
+    if (data.code === "tts_timeout" && typeof data.timeoutSeconds === "number") {
+      const seconds = data.timeoutSeconds;
+      return typeof data.connectionName === "string" && data.connectionName
+        ? translate("tts.errors.timeoutConnection", { seconds, name: data.connectionName })
+        : translate("tts.errors.timeout", { seconds });
+    }
+    const error = typeof data.error === "string" ? data.error : "";
+    const detail = typeof data.detail === "string" ? data.detail : "";
+    const message = typeof data.message === "string" ? data.message : "";
+    return [error || message || fallback, detail].filter(Boolean).join(": ");
+  } catch {
+    return `${fallback}: ${raw.slice(0, 500)}`;
+  }
 }
 
 export function normalizeTTSPlaybackDelayMs(delayMs: number | undefined): number {
@@ -325,6 +363,7 @@ class TTSService {
   private blobListeners = new Set<(blob: Blob) => void>();
   private livePlaybackVolume: number | null = null;
   private livePlaybackMuted: boolean | null = null;
+  private currentPcmPlayer: TTSPcmStreamPlayer | null = null;
   private playback: TTSPlayback | null = null;
 
   // Listeners
@@ -374,26 +413,7 @@ class TTSService {
   }
 
   private async readError(res: Response): Promise<string> {
-    const fallback = `TTS request failed (${res.status})`;
-    const raw = await res.text().catch(() => "");
-    if (!raw.trim()) return fallback;
-
-    try {
-      const data = JSON.parse(raw) as Record<string, unknown>;
-      // A timeout says where its limit is set: these settings, or the audio connection that was used.
-      if (data.code === "tts_timeout" && typeof data.timeoutSeconds === "number") {
-        const seconds = data.timeoutSeconds;
-        return typeof data.connectionName === "string" && data.connectionName
-          ? translate("tts.errors.timeoutConnection", { seconds, name: data.connectionName })
-          : translate("tts.errors.timeout", { seconds });
-      }
-      const error = typeof data.error === "string" ? data.error : "";
-      const detail = typeof data.detail === "string" ? data.detail : "";
-      const message = typeof data.message === "string" ? data.message : "";
-      return [error || message || fallback, detail].filter(Boolean).join(": ");
-    } catch {
-      return `${fallback}: ${raw.slice(0, 500)}`;
-    }
+    return readTTSApiError(res);
   }
 
   private isCurrentSequence(sequence: number): boolean {
@@ -444,6 +464,7 @@ class TTSService {
   setCurrentPlaybackVolume(volume: number, muted = false): void {
     this.livePlaybackVolume = clampPlaybackVolume(volume);
     this.livePlaybackMuted = muted;
+    this.currentPcmPlayer?.setVolume(volume, muted);
     if (!this.audio) return;
     this.applyPlaybackOptions(this.audio, { volume, muted });
   }
@@ -946,6 +967,396 @@ class TTSService {
     }
   }
 
+  /**
+   * Like speakSequence, but the request list can keep growing after playback
+   * has already started — for speaking a message's completed sentences as
+   * they stream in instead of waiting for the whole message to finish.
+   * Unlike speakSequence's `progressive` mode, chunks are fetched only once
+   * dequeued (no one-ahead prefetch), trading a small per-chunk gap for a
+   * much simpler dynamic-queue implementation.
+   */
+  startStreamingSequence(id?: string, options: TTSSpeakSequenceOptions = {}): TTSStreamingSequenceHandle {
+    this.stop();
+    this.beginPlaybackOptions(options);
+    const sequence = ++this.sequence;
+    this.preparePlayback();
+    this.lastError = null;
+    this.setState("loading", id ?? null);
+
+    const abortController = new AbortController();
+    this.abortController = abortController;
+    const abortFromCaller = () => abortController.abort();
+    const detachAbortSignal = () => options.signal?.removeEventListener("abort", abortFromCaller);
+    if (options.signal?.aborted) {
+      abortController.abort();
+    } else {
+      options.signal?.addEventListener("abort", abortFromCaller, { once: true });
+    }
+
+    const pending: TTSSpeakRequest[] = [];
+    let finished = false;
+    let wake: (() => void) | null = null;
+
+    const waitForWork = (): Promise<boolean> =>
+      new Promise((resolve) => {
+        if (abortController.signal.aborted || pending.length > 0 || finished) {
+          resolve(pending.length > 0);
+          return;
+        }
+        wake = () => resolve(pending.length > 0);
+      });
+
+    const push = (requests: TTSSpeakRequest[]) => {
+      if (finished || abortController.signal.aborted) return;
+      const playable = requests.filter((request) => request.text.trim().length > 0);
+      if (playable.length === 0) return;
+      pending.push(...playable);
+      wake?.();
+      wake = null;
+    };
+    const finish = () => {
+      finished = true;
+      wake?.();
+      wake = null;
+    };
+    const abort = () => abortController.abort();
+
+    /**
+     * Take the next request, merging any immediately-following compatible ones.
+     *
+     * Sentences are enqueued eagerly, the moment each one finishes streaming in, to keep
+     * time-to-first-audio low. But a fast model can finish the whole message while the first
+     * sentence is still synthesizing, leaving a queue of one-sentence requests — and sending
+     * those separately pays the provider's per-request startup latency once per sentence,
+     * audible as a gap before every sentence. Merging the backlog means the first sentence
+     * still goes out immediately and alone, then everything already available follows as one
+     * continuous stream.
+     *
+     * Restricted to provider-streamed requests: those bypass the audio cache (so merging
+     * cannot mismatch per-chunk cache keys against their text) and play as a continuous
+     * stream, which a longer request only makes smoother.
+     */
+    const dequeueCoalesced = (): TTSSpeakRequest | null => {
+      const first = pending.shift() ?? null;
+      if (!first?.streamProviderSynthesis || first.pauseAfterMs) return first;
+
+      let text = first.text;
+      while (pending.length > 0) {
+        const next = pending[0]!;
+        if (
+          !next.streamProviderSynthesis ||
+          next.voice !== first.voice ||
+          next.speaker !== first.speaker ||
+          next.tone !== first.tone ||
+          text.length + next.text.length + 1 > MAX_COALESCED_STREAM_CHARS
+        ) {
+          break;
+        }
+        pending.shift();
+        text = `${text} ${next.text}`;
+        // A queued pause is a deliberate dialogue gap — stop merging so it survives.
+        if (next.pauseAfterMs) return { ...first, text, pauseAfterMs: next.pauseAfterMs };
+      }
+      return text === first.text ? first : { ...first, text };
+    };
+
+    const fetchChunk = async (request: TTSSpeakRequest, index: number) => {
+      try {
+        const blob = await this.getAudioBlob(request.text, {
+          speaker: request.speaker,
+          tone: request.tone,
+          voice: request.voice,
+          narrator: request.narrator,
+          audioConnectionId: options.audioConnectionId,
+          signal: abortController.signal,
+          cacheKey: request.cacheKey,
+          cacheAliases: request.cacheAliases,
+        });
+        return { ok: true as const, blob, request, index };
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error("TTS request failed");
+        return { ok: false as const, error, request, index };
+      }
+    };
+
+    const playBlob = async (blob: Blob, request: TTSSpeakRequest, index: number): Promise<void> => {
+      if (!this.isCurrentSequence(sequence)) return;
+      this.cleanup();
+
+      const objectUrl = URL.createObjectURL(blob);
+      if (!this.isCurrentSequence(sequence)) {
+        URL.revokeObjectURL(objectUrl);
+        return;
+      }
+      this.currentObjectUrl = objectUrl;
+
+      const audio = this.getPlaybackElement();
+      audio.src = objectUrl;
+      this.applyPlaybackOptions(audio, options);
+      this.audio = audio;
+      this.playback = {
+        element: audio,
+        blob,
+        chatId: options.chatId ?? null,
+        characterId: request.characterId ?? null,
+        text: request.text,
+      };
+      const runChunkStart = () => {
+        try {
+          options.onChunkStart?.(request, index);
+        } catch (err) {
+          console.warn("[TTS] Chunk start callback failed:", err);
+        }
+      };
+      const runChunkEnd = () => {
+        try {
+          options.onChunkEnd?.(request, index);
+        } catch (err) {
+          console.warn("[TTS] Chunk end callback failed:", err);
+        }
+      };
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const settle = (callback: () => void) => {
+          if (settled) return;
+          settled = true;
+          abortController.signal.removeEventListener("abort", onAbort);
+          callback();
+        };
+        const onAbort = () => {
+          try {
+            audio.pause();
+          } catch {
+            /* ignore interrupted playback cleanup */
+          }
+          settle(resolve);
+        };
+        const fail = (error: Error) => {
+          if (!this.isCurrentSequence(sequence) || this.audio !== audio) return;
+          settle(() => {
+            this.cleanup();
+            this.lastError = error.message;
+            this.setState("error");
+            reject(error);
+          });
+        };
+
+        abortController.signal.addEventListener("abort", onAbort, { once: true });
+        audio.onended = () => {
+          if (!this.isCurrentSequence(sequence) || this.audio !== audio) return;
+          settle(() => {
+            try {
+              runChunkEnd();
+            } finally {
+              this.cleanup();
+              resolve();
+            }
+          });
+        };
+        audio.onerror = () => {
+          try {
+            runChunkEnd();
+          } finally {
+            fail(new Error("Audio playback failed"));
+          }
+        };
+
+        void playWhenAvailable(audio, abortController.signal, () => {
+          if (this.isCurrentSequence(sequence) && this.audio === audio) {
+            this.setState("blocked", request.activeId ?? id ?? null);
+          }
+        })
+          .then(() => {
+            if (!this.isCurrentSequence(sequence) || this.audio !== audio) return;
+            runChunkStart();
+            this.setState("playing", request.activeId ?? id ?? null);
+          })
+          .catch((err) => fail(err instanceof Error ? err : new Error("Browser blocked audio playback")));
+      });
+    };
+
+    /**
+     * Synthesizes one chunk onto the session's shared PCM player and resolves once its bytes are
+     * received and scheduled — not once they've finished playing. The caller (the loop below)
+     * relies on that: it moves on to the next queued chunk immediately, so that chunk's synthesis
+     * runs on the GPU while this one is still audible, instead of the GPU going idle until
+     * playback catches up. All chunks in a session share one player/AudioContext (created lazily
+     * on the first chunk) so they queue onto a single continuous timeline.
+     */
+    const streamChunk = async (request: TTSSpeakRequest, index: number): Promise<void> => {
+      if (!this.isCurrentSequence(sequence)) return;
+      const runChunkStart = () => {
+        try {
+          options.onChunkStart?.(request, index);
+        } catch (err) {
+          console.warn("[TTS] Chunk start callback failed:", err);
+        }
+      };
+      const runChunkEnd = () => {
+        try {
+          options.onChunkEnd?.(request, index);
+        } catch (err) {
+          console.warn("[TTS] Chunk end callback failed:", err);
+        }
+      };
+
+      try {
+        await streamPcmChunk(
+          (sampleRate) => {
+            if (!this.currentPcmPlayer) {
+              this.currentPcmPlayer = new TTSPcmStreamPlayer(
+                sampleRate,
+                this.livePlaybackVolume ?? options.volume,
+                this.livePlaybackMuted ?? options.muted,
+              );
+            }
+            return this.currentPcmPlayer;
+          },
+          request.text,
+          {
+            voice: request.voice,
+            speaker: request.speaker,
+            tone: request.tone,
+            audioConnectionId: options.audioConnectionId,
+            signal: abortController.signal,
+            onFirstAudio: () => {
+              if (!this.isCurrentSequence(sequence)) return;
+              runChunkStart();
+              this.setState("playing", request.activeId ?? id ?? null);
+            },
+          },
+        );
+        // "End" here means this chunk's synthesis is done and queued, not that it has finished
+        // playing — nothing downstream currently depends on the stricter timing, and the whole
+        // point of the shared timeline is that chunk boundaries no longer produce a real gap.
+        if (!abortController.signal.aborted) runChunkEnd();
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") return;
+        if (!this.isCurrentSequence(sequence)) return;
+        this.lastError = err instanceof Error ? err.message : "TTS streaming playback failed";
+        this.setState("error");
+        throw err instanceof Error ? err : new Error("TTS streaming playback failed");
+      }
+    };
+
+    /** Waits for the shared PCM player's queued audio to actually finish playing, then releases it. */
+    const drainPcmPlayer = async (): Promise<void> => {
+      const player = this.currentPcmPlayer;
+      if (!player) return;
+      // An already-fired abort won't retrigger a freshly-added "abort" listener below, so it
+      // must be checked up front — otherwise cancelling mid-sequence would wait out the full
+      // remaining playback instead of stopping immediately.
+      if (abortController.signal.aborted) {
+        if (this.currentPcmPlayer === player) {
+          player.stop();
+          this.currentPcmPlayer = null;
+        }
+        return;
+      }
+      const remainingMs = player.remainingSeconds() * 1000;
+      if (remainingMs > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, remainingMs);
+          abortController.signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              resolve();
+            },
+            { once: true },
+          );
+        });
+      }
+      if (this.currentPcmPlayer === player) {
+        player.stop();
+        this.currentPcmPlayer = null;
+      }
+    };
+
+    void (async () => {
+      let index = 0;
+      let played = 0;
+      const fetchErrors: Error[] = [];
+
+      for (;;) {
+        const hasWork = await waitForWork();
+        if (!this.isCurrentSequence(sequence) || abortController.signal.aborted) break;
+        if (!hasWork) break; // finished() was called and the queue is drained
+
+        const request = dequeueCoalesced();
+        if (!request) continue;
+        const currentIndex = index;
+        index += 1;
+
+        if (request.streamProviderSynthesis) {
+          try {
+            await streamChunk(request, currentIndex);
+            played += 1;
+            if (request.pauseAfterMs) {
+              // Unreachable today — dialogue pauses only come from the non-incremental
+              // multi-speaker extraction path, which never feeds this queue — but if that
+              // changes, drain the shared timeline first so the requested silence is actually
+              // audible instead of swallowed by audio still catching up to real time.
+              await drainPcmPlayer();
+              await waitForPlaybackDelay(request.pauseAfterMs, abortController.signal);
+            }
+          } catch (err) {
+            if (err instanceof Error && err.name === "AbortError") break;
+            detachAbortSignal();
+            if (this.abortController === abortController) this.abortController = null;
+            this.currentPcmPlayer?.stop();
+            this.currentPcmPlayer = null;
+            return;
+          }
+          if (!this.isCurrentSequence(sequence)) break;
+          continue;
+        }
+
+        const result = await fetchChunk(request, currentIndex);
+        if (!this.isCurrentSequence(sequence)) break;
+
+        if (!result.ok) {
+          if (result.error.name === "AbortError") break;
+          fetchErrors.push(result.error);
+          continue;
+        }
+
+        try {
+          await playBlob(result.blob, result.request, result.index);
+          await waitForPlaybackDelay(result.request.pauseAfterMs, abortController.signal);
+          played += 1;
+        } catch (err) {
+          if (err instanceof Error && err.name === "AbortError") break;
+          detachAbortSignal();
+          if (this.abortController === abortController) this.abortController = null;
+          return;
+        }
+        if (!this.isCurrentSequence(sequence)) break;
+      }
+
+      detachAbortSignal();
+      if (this.abortController === abortController) this.abortController = null;
+      if (!this.isCurrentSequence(sequence)) return;
+      await drainPcmPlayer();
+      if (!this.isCurrentSequence(sequence)) return;
+      if (fetchErrors.length > 0) {
+        console.warn("[TTS] Skipped failed audio chunks:", fetchErrors);
+        this.lastError =
+          fetchErrors.length === 1
+            ? fetchErrors[0]!.message
+            : `${fetchErrors.length} TTS chunks failed; first error: ${fetchErrors[0]!.message}`;
+      }
+      if (played === 0 && fetchErrors.length > 0 && fetchErrors.length === index) {
+        this.setState("error");
+        return;
+      }
+      this.setState("idle");
+    })();
+
+    return { push, finish, abort };
+  }
+
   /** Stop any in-progress fetch or playback. */
   stop(): void {
     this.sequence += 1;
@@ -953,6 +1364,10 @@ class TTSService {
     this.abortController = null;
     this.clearPlaybackOptions();
 
+    if (this.currentPcmPlayer) {
+      this.currentPcmPlayer.stop();
+      this.currentPcmPlayer = null;
+    }
     this.cleanup();
     this.lastError = null;
     this.setState("idle");

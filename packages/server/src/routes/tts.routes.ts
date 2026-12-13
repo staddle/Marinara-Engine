@@ -13,6 +13,8 @@ import {
   resolveTtsRequestTimeoutMs,
   TTS_SETTINGS_KEY,
   TTS_API_KEY_MASK,
+  TTS_CLONE_VOICE_ID,
+  isTTSCloneVoice,
   ELEVENLABS_AUDIO_TAG_FOR_GAME_EMOTION,
   elevenLabsModelSupportsAudioTags,
   elevenLabsModelSupportsSpeed,
@@ -41,6 +43,14 @@ import { createConnectionsStorage } from "../services/storage/connections.storag
 import { encryptApiKey, decryptApiKey } from "../utils/crypto.js";
 import { getChatGenerationTimeoutMs, isTtsLocalUrlsEnabled } from "../config/runtime-config.js";
 import { safeFetch } from "../utils/security.js";
+import {
+  CloneReferenceError,
+  TTS_CLONE_REFERENCE_ROOT,
+  deleteCloneReference,
+  locateCloneReference,
+  readCloneReference,
+  saveCloneReferenceUpload,
+} from "../platform/tts-clone-reference-files.js";
 import { isLocalInferenceBaseUrl } from "../middleware/ip-allowlist.js";
 import { detectTTSAudioMimeType, resolveTTSAudioResponseContentType } from "../services/audio/audio-content-type.js";
 export { detectTTSAudioMimeType, resolveTTSAudioResponseContentType } from "../services/audio/audio-content-type.js";
@@ -138,6 +148,7 @@ const NANOGPT_ELEVENLABS_VOICES = [
   "Will",
 ];
 const MAX_TTS_AUDIO_BYTES = 20 * 1024 * 1024;
+const MAX_CLONE_REFERENCE_BYTES = 25 * 1024 * 1024;
 
 const speakSchema = z.object({
   text: z.string().min(1).max(4096),
@@ -366,10 +377,40 @@ function withoutTemperatureCustomParameter(value: Record<string, unknown> | unde
 }
 
 /** The stored config, or null when one is stored that this version cannot read. */
+/**
+ * Pre-sentinel configs used a separate `voiceInputMode: "clone"` flag (now removed) to force every
+ * line through the clone endpoint regardless of the selected voice. Rewrite those voice fields to the
+ * `TTS_CLONE_VOICE_ID` sentinel on load so already-configured cloning setups keep working unchanged.
+ */
+function migrateLegacyCloneVoiceFields(profile: Record<string, unknown> | null | undefined): void {
+  if (!profile || profile.voiceInputMode !== "clone") return;
+  profile.voice = TTS_CLONE_VOICE_ID;
+  if (profile.narratorVoiceEnabled) profile.narratorVoice = TTS_CLONE_VOICE_ID;
+  if (Array.isArray(profile.voiceAssignments)) {
+    profile.voiceAssignments = (profile.voiceAssignments as Array<Record<string, unknown>>).map((assignment) => ({
+      ...assignment,
+      voice: TTS_CLONE_VOICE_ID,
+    }));
+  }
+  if (profile.npcDefaultVoicesEnabled) {
+    profile.npcDefaultMaleVoices = [TTS_CLONE_VOICE_ID];
+    profile.npcDefaultFemaleVoices = [TTS_CLONE_VOICE_ID];
+  }
+}
+
+function migrateLegacyCloneConfig(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const obj = raw as Record<string, unknown>;
+  if (obj.source === "openai") migrateLegacyCloneVoiceFields(obj);
+  const sourceProfiles = obj.sourceProfiles as Record<string, unknown> | undefined;
+  migrateLegacyCloneVoiceFields(sourceProfiles?.openai as Record<string, unknown> | undefined);
+  return obj;
+}
+
 function readStoredConfig(raw: string | null): TTSConfig | null {
   if (!raw) return ttsConfigSchema.parse({});
   try {
-    return ttsConfigSchema.parse(JSON.parse(raw));
+    return ttsConfigSchema.parse(migrateLegacyCloneConfig(JSON.parse(raw)));
   } catch {
     return null;
   }
@@ -764,7 +805,13 @@ export function ttsRunsLocally(cfg: Pick<TTSConfig, "source" | "baseUrl">): bool
  * servers (Kokoro, AllTalk: the Own speech server) may without TTS_LOCAL_URLS_ENABLED (#10193); others need the flag.
  */
 function allowLocalTtsUrl(cfg: TTSConfig) {
-  return cfg.source === "pockettts" || cfg.source === "openai" || isTtsLocalUrlsEnabled();
+  return (
+    cfg.source === "pockettts" ||
+    cfg.source === "openai" ||
+    cfg.source === "audio_cpp" ||
+    cfg.source === "sglang_omni" ||
+    isTtsLocalUrlsEnabled()
+  );
 }
 
 function elevenLabsApiRoot(baseUrl: string) {
@@ -991,6 +1038,14 @@ function optionalBearerHeaders(apiKey: string) {
   return headers;
 }
 
+/** Fish Audio expects the model as a literal `model` header, not a body field. */
+function fishAudioHeaders(apiKey: string, model: string) {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (apiKey) headers["Authorization"] = `Bearer ${apiKey}`;
+  if (model) headers["model"] = model;
+  return headers;
+}
+
 /** Auth headers for a source's model list: the same key headers /tts/speak sends. */
 export function ttsCatalogHeaders(source: string, apiKey: string): Record<string, string> {
   if (source === "elevenlabs") return elevenLabsHeaders(apiKey);
@@ -1183,6 +1238,38 @@ export async function fetchElevenLabsVoiceOptions(
   return voiceOptions;
 }
 
+/** Build the multipart body for an OpenAI-compatible voice-cloning /audio/speech/clone request. */
+async function buildCloneFormData(text: string, cfg: TTSConfig): Promise<FormData> {
+  const form = new FormData();
+  form.set("text", text);
+  form.set("ref_text", cfg.cloneReferenceText ?? "");
+  // A missing or invalid clip sends the request without one, and the provider says what it needs.
+  const clip = cfg.cloneReferenceAudioFile ? await readCloneReference(cfg.cloneReferenceAudioFile) : null;
+  if (clip) {
+    form.append(
+      "ref_audio",
+      new Blob([new Uint8Array(clip.bytes)], { type: clip.mime }),
+      cfg.cloneReferenceAudioName || clip.name,
+    );
+  }
+  return form;
+}
+
+/**
+ * SGLang-Omni's `references[].audio_path` accepts a data URL, so the reference
+ * clip already uploaded for OpenAI-style cloning can be reused as-is — no
+ * shared filesystem path or network reachability between the two servers required.
+ */
+async function buildSglangOmniReferences(
+  cfg: TTSConfig,
+): Promise<Array<{ audio_path: string; text: string }> | undefined> {
+  const clip = cfg.cloneReferenceAudioFile ? await readCloneReference(cfg.cloneReferenceAudioFile) : null;
+  if (!clip) return undefined;
+  return [
+    { audio_path: `data:${clip.mime};base64,${clip.bytes.toString("base64")}`, text: cfg.cloneReferenceText ?? "" },
+  ];
+}
+
 export async function fetchAllElevenLabsVoiceOptions(baseUrl: string, apiKey: string): Promise<VoiceOption[]> {
   const results = await Promise.allSettled([
     fetchElevenLabsVoiceOptions(baseUrl, apiKey),
@@ -1304,7 +1391,18 @@ async function fetchProviderVoices(cfg: TTSConfig): Promise<TTSVoicesResponse> {
     return voices.length > 0 ? responseFromVoiceOptions(cfg.source, voices, true) : fallbackVoices(cfg.source);
   }
 
-  const res = await safeFetch(openAiVoiceUrl(base, "/audio/voices"), {
+  // Providers differ on where the voice list lives: OpenAI-compatible servers usually
+  // expose /audio/voices, but some only serve /voices. Try both before giving up.
+  for (const path of ["/audio/voices", "/voices"]) {
+    const voices = await fetchOpenAiCompatibleVoiceOptions(openAiVoiceUrl(base, path), cfg).catch(() => []);
+    if (voices.length > 0) return responseFromVoiceOptions(cfg.source, voices, true);
+  }
+
+  return fallbackVoices(cfg.source);
+}
+
+async function fetchOpenAiCompatibleVoiceOptions(url: string, cfg: TTSConfig): Promise<VoiceOption[]> {
+  const res = await safeFetch(url, {
     headers: openAiHeaders(cfg.apiKey),
     signal: AbortSignal.timeout(10_000),
     policy: {
@@ -1315,10 +1413,9 @@ async function fetchProviderVoices(cfg: TTSConfig): Promise<TTSVoicesResponse> {
     maxResponseBytes: 2 * 1024 * 1024,
   });
 
-  if (!res.ok) return fallbackVoices(cfg.source);
+  if (!res.ok) return [];
 
-  const voices = parseVoiceOptions(await res.json());
-  return voices.length > 0 ? responseFromVoiceOptions(cfg.source, voices, true) : fallbackVoices(cfg.source);
+  return parseVoiceOptions(await res.json());
 }
 
 // Routes
@@ -1442,6 +1539,53 @@ export async function ttsRoutes(app: FastifyInstance) {
       }
       return fallbackVoices(cfg.source);
     }
+  });
+
+  /**
+   * POST /api/tts/clone-reference
+   * Uploads a reference audio clip for OpenAI-compatible voice cloning.
+   * Callers should delete the previous clip (if any) after a successful re-upload.
+   */
+  app.post("/clone-reference", async (req, reply) => {
+    const data = await req.file({ limits: { fileSize: MAX_CLONE_REFERENCE_BYTES } });
+    if (!data) return reply.status(400).send({ error: "No file uploaded" });
+    try {
+      const file = await saveCloneReferenceUpload(data.file, data.filename, () => data.file.truncated === true);
+      return { file, name: data.filename };
+    } catch (err) {
+      if (err instanceof CloneReferenceError) return reply.status(400).send({ error: err.message });
+      throw err;
+    }
+  });
+
+  /**
+   * GET /api/tts/clone-reference/:filename
+   * Streams back a stored reference clip so it can be previewed in the UI.
+   */
+  app.get<{ Params: { filename: string } }>("/clone-reference/:filename", async (req, reply) => {
+    let clip: Awaited<ReturnType<typeof locateCloneReference>>;
+    try {
+      clip = await locateCloneReference(req.params.filename);
+    } catch {
+      return reply.status(400).send({ error: "Invalid path" });
+    }
+    if (!clip) return reply.status(404).send({ error: "Not found" });
+    reply.header("Content-Type", clip.mime);
+    return reply.sendFile(clip.name, TTS_CLONE_REFERENCE_ROOT);
+  });
+
+  /**
+   * DELETE /api/tts/clone-reference/:filename
+   * Removes a previously uploaded reference clip.
+   */
+  app.delete<{ Params: { filename: string } }>("/clone-reference/:filename", async (req, reply) => {
+    try {
+      await deleteCloneReference(req.params.filename);
+    } catch (err) {
+      if (err instanceof CloneReferenceError) return reply.status(400).send({ error: err.message });
+      throw err;
+    }
+    return reply.status(204).send();
   });
 
   /**
@@ -1649,6 +1793,18 @@ export async function ttsRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "xAI API key is not configured" });
     }
 
+    if (cfg.source === "audio_cpp" && !cfg.audioCppVoiceRefPath) {
+      return reply.status(400).send({ error: "audio.cpp voice reference path is not configured" });
+    }
+
+    if (cfg.source === "fish_audio" && !cfg.apiKey) {
+      return reply.status(400).send({ error: "Fish Audio API key is not configured" });
+    }
+
+    if (cfg.source === "fish_audio" && !cfg.fishAudioReferenceId) {
+      return reply.status(400).send({ error: "Fish Audio voice reference ID is not configured" });
+    }
+
     const requestVoice = resolveTTSRequestVoice(cfg.voice, narratorCfg ? mainCfg.narratorSourceVoice : voice);
 
     // The built-in voice model runs inside Marinara: no address, key or request to a server.
@@ -1671,12 +1827,20 @@ export async function ttsRoutes(app: FastifyInstance) {
       return reply.status(400).send({ error: "ElevenLabs voice is not selected" });
     }
 
+    const useOpenAiClone = cfg.source === "openai" && isTTSCloneVoice(requestVoice);
+    if (useOpenAiClone && !cfg.cloneReferenceAudioFile) {
+      return reply.status(400).send({ error: "Upload a voice cloning reference clip before using TTS." });
+    }
+
     const base = configuredBaseUrl(cfg);
-    const useNanoGptSpeech = isNanoGptBaseUrl(base);
+    const useNanoGptSpeech = !useOpenAiClone && isNanoGptBaseUrl(base);
     const usePocketTtsSpeech = cfg.source === "pockettts";
     const pocketTtsApiMode = usePocketTtsSpeech ? await detectPocketTtsApiMode(cfg) : null;
     const useOfficialPocketTtsSpeech = pocketTtsApiMode === "official";
     const useXaiSpeech = cfg.source === "xai";
+    const useAudioCppSpeech = cfg.source === "audio_cpp";
+    const useFishAudioSpeech = cfg.source === "fish_audio";
+    const useSglangOmniSpeech = cfg.source === "sglang_omni";
     const configuredModel = (cfg.model || TTS_SOURCE_DEFAULTS[cfg.source].model).trim();
     const model = useNanoGptSpeech
       ? normalizeNanoGptTtsModelId(configuredModel)
@@ -1702,17 +1866,23 @@ export async function ttsRoutes(app: FastifyInstance) {
           : true;
     const elevenLabsSpeed = clampElevenLabsSpeed(cfg.speed);
     const xaiSpeed = clampXaiSpeed(cfg.speed);
-    const url = useNanoGptSpeech
-      ? `${nanoGptV1BaseUrl(base)}/audio/speech`
-      : usePocketTtsSpeech
-        ? useOfficialPocketTtsSpeech
-          ? `${base}/tts`
-          : `${pocketTtsV1BaseUrl(base)}/audio/speech`
-        : useXaiSpeech
-          ? `${base}/tts`
-          : cfg.source === "elevenlabs"
-            ? `${elevenLabsApiRoot(base)}/v1/text-to-speech/${encodeURIComponent(requestVoice)}?output_format=mp3_44100_128`
-            : openAiVoiceUrl(base, "/audio/speech");
+    const url = useOpenAiClone
+      ? openAiVoiceUrl(base, "/audio/speech/clone")
+      : useNanoGptSpeech
+        ? `${nanoGptV1BaseUrl(base)}/audio/speech`
+        : usePocketTtsSpeech
+          ? useOfficialPocketTtsSpeech
+            ? `${base}/tts`
+            : `${pocketTtsV1BaseUrl(base)}/audio/speech`
+          : useXaiSpeech
+            ? `${base}/tts`
+            : cfg.source === "elevenlabs"
+              ? `${elevenLabsApiRoot(base)}/v1/text-to-speech/${encodeURIComponent(requestVoice)}?output_format=mp3_44100_128`
+              : useFishAudioSpeech
+                ? `${base}/v1/tts`
+                : useSglangOmniSpeech
+                  ? `${base}/v1/audio/speech`
+                  : openAiVoiceUrl(base, "/audio/speech");
     const providerText =
       cfg.source === "elevenlabs" || nanoGptElevenLabsModel ? buildElevenLabsTextInput(text, tone, model) : text;
     const elevenLabsLanguageCode = cfg.elevenLabsLanguageCode?.trim();
@@ -1728,6 +1898,9 @@ export async function ttsRoutes(app: FastifyInstance) {
 
     let providerRes: Response;
     try {
+      const cloneForm = useOpenAiClone ? await buildCloneFormData(providerText, cfg) : null;
+      const sglangOmniReferences = useSglangOmniSpeech ? await buildSglangOmniReferences(cfg) : undefined;
+
       providerRes = await safeFetch(url, {
         method: "POST",
         headers: useNanoGptSpeech
@@ -1736,50 +1909,78 @@ export async function ttsRoutes(app: FastifyInstance) {
             ? openAiHeaders(cfg.apiKey)
             : cfg.source === "elevenlabs"
               ? elevenLabsHeaders(cfg.apiKey)
-              : useOfficialPocketTtsSpeech
+              : useOpenAiClone || useOfficialPocketTtsSpeech
                 ? optionalBearerHeaders(cfg.apiKey)
-                : openAiHeaders(cfg.apiKey),
-        body: useNanoGptSpeech
-          ? JSON.stringify({
-              model,
-              input: providerText,
-              voice: requestVoice || "alloy",
-              ...(includeSpeed ? { speed: cfg.speed } : {}),
-              response_format: audioFormat,
-              ...(speechInstructions ? { instructions: speechInstructions } : {}),
-            })
-          : useXaiSpeech
+                : useFishAudioSpeech
+                  ? fishAudioHeaders(cfg.apiKey, model)
+                  : openAiHeaders(cfg.apiKey),
+        body: cloneForm
+          ? cloneForm
+          : useNanoGptSpeech
             ? JSON.stringify({
-                text: providerText,
-                voice_id: requestVoice || "eve",
-                language: "auto",
-                output_format: {
-                  codec: audioFormat,
-                  sample_rate: audioFormat === "mp3" ? 44_100 : 24_000,
-                  ...(audioFormat === "mp3" ? { bit_rate: 128_000 } : {}),
-                },
-                ...(includeSpeed ? { speed: xaiSpeed } : {}),
+                model,
+                input: providerText,
+                voice: requestVoice || "alloy",
+                ...(includeSpeed ? { speed: cfg.speed } : {}),
+                response_format: audioFormat,
+                ...(speechInstructions ? { instructions: speechInstructions } : {}),
               })
-            : cfg.source === "elevenlabs"
+            : useXaiSpeech
               ? JSON.stringify({
                   text: providerText,
-                  model_id: model,
-                  ...(elevenLabsLanguageCode ? { language_code: elevenLabsLanguageCode } : {}),
-                  voice_settings: {
-                    stability: cfg.elevenLabsStability,
-                    ...(includeSpeed ? { speed: elevenLabsSpeed } : {}),
+                  voice_id: requestVoice || "eve",
+                  language: "auto",
+                  output_format: {
+                    codec: audioFormat,
+                    sample_rate: audioFormat === "mp3" ? 44_100 : 24_000,
+                    ...(audioFormat === "mp3" ? { bit_rate: 128_000 } : {}),
                   },
+                  ...(includeSpeed ? { speed: xaiSpeed } : {}),
                 })
-              : useOfficialPocketTtsSpeech
-                ? pocketTtsForm
-                : JSON.stringify({
-                    model,
-                    input: providerText,
-                    voice: requestVoice || (usePocketTtsSpeech ? "alba" : ""),
-                    ...(includeSpeed ? { speed: cfg.speed } : {}),
-                    response_format: audioFormat,
-                    ...(speechInstructions ? { instructions: speechInstructions } : {}),
-                  }),
+              : cfg.source === "elevenlabs"
+                ? JSON.stringify({
+                    text: providerText,
+                    model_id: model,
+                    ...(elevenLabsLanguageCode ? { language_code: elevenLabsLanguageCode } : {}),
+                    voice_settings: {
+                      stability: cfg.elevenLabsStability,
+                      ...(includeSpeed ? { speed: elevenLabsSpeed } : {}),
+                    },
+                  })
+                : useOfficialPocketTtsSpeech
+                  ? pocketTtsForm
+                  : useAudioCppSpeech
+                    ? JSON.stringify({
+                        model,
+                        input: providerText,
+                        // audio.cpp's own example used 96 for a ~70-char input; scale from that
+                        // ratio with headroom so longer chunks don't get cut off mid-sentence.
+                        max_tokens: Math.min(4096, Math.max(96, Math.ceil(providerText.length * 1.5))),
+                        voice_ref: { type: "path", path: cfg.audioCppVoiceRefPath },
+                        reference_text: cfg.cloneReferenceText,
+                      })
+                    : useFishAudioSpeech
+                      ? JSON.stringify({
+                          text: providerText,
+                          reference_id: cfg.fishAudioReferenceId,
+                          format: audioFormat,
+                        })
+                      : useSglangOmniSpeech
+                        ? JSON.stringify({
+                            model,
+                            voice: requestVoice || "default",
+                            input: providerText,
+                            response_format: audioFormat,
+                            ...(sglangOmniReferences ? { references: sglangOmniReferences } : {}),
+                          })
+                        : JSON.stringify({
+                            model,
+                            input: providerText,
+                            voice: requestVoice || (usePocketTtsSpeech ? "alba" : ""),
+                            ...(includeSpeed ? { speed: cfg.speed } : {}),
+                            response_format: audioFormat,
+                            ...(speechInstructions ? { instructions: speechInstructions } : {}),
+                          }),
         signal: AbortSignal.timeout(cfg.requestTimeoutMs),
         // undici otherwise stops waiting after 300 s, whatever the limit above says.
         agentOptions: { headersTimeout: cfg.requestTimeoutMs, bodyTimeout: cfg.requestTimeoutMs },
@@ -1904,5 +2105,74 @@ export async function ttsRoutes(app: FastifyInstance) {
     reply.header("Content-Type", responseContentType);
     reply.header("Content-Length", String(audioBuffer.byteLength));
     return reply.send(Buffer.from(audioBuffer));
+  });
+
+  /**
+   * POST /api/tts/speak-stream
+   * SGLang-Omni only: relays raw PCM audio bytes to the browser as the vocoder
+   * emits them, instead of waiting for the whole clip — lets Call Mode start
+   * playing a line before its synthesis has finished. Every other source only
+   * supports the request/response shape of /speak above.
+   */
+  app.post("/speak-stream", async (req, reply) => {
+    const { text, voice, audioConnectionId } = speakSchema.parse(req.body);
+    const cfg = await resolveAudioConfig(storage, connections, audioConnectionId);
+
+    if (!cfg.enabled) {
+      return reply.status(400).send({ error: "TTS is not enabled" });
+    }
+    if (cfg.connectionUnavailable) {
+      return reply.status(409).send({ error: TTS_CONNECTION_UNAVAILABLE });
+    }
+    if (cfg.source !== "sglang_omni") {
+      return reply.status(400).send({ error: "Streaming speech requires the SGLang Omni source" });
+    }
+
+    const base = configuredBaseUrl(cfg);
+    const model = (cfg.model || TTS_SOURCE_DEFAULTS[cfg.source].model).trim();
+    const requestVoice = resolveTTSRequestVoice(cfg.voice, voice);
+    const references = await buildSglangOmniReferences(cfg);
+
+    let providerRes: Response;
+    try {
+      providerRes = await safeFetch(`${base}/v1/audio/speech`, {
+        method: "POST",
+        headers: openAiHeaders(cfg.apiKey),
+        body: JSON.stringify({
+          model,
+          voice: requestVoice || "default",
+          input: text,
+          stream: true,
+          response_format: "pcm",
+          ...(references ? { references } : {}),
+        }),
+        signal: AbortSignal.timeout(cfg.requestTimeoutMs),
+        agentOptions: { headersTimeout: cfg.requestTimeoutMs, bodyTimeout: cfg.requestTimeoutMs },
+        policy: {
+          allowLocal: allowLocalTtsUrl(cfg),
+          allowedProtocols: ["https:", "http:"],
+          flagName: "TTS_LOCAL_URLS_ENABLED",
+        },
+        maxResponseBytes: MAX_TTS_AUDIO_BYTES,
+        bufferResponse: false,
+      });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error && err.name === "TimeoutError" ? "TTS request timed out" : "TTS provider unreachable";
+      req.log.error(err, "TTS streaming provider request failed");
+      return reply.status(502).send({ error: isRefusedFetch(err) ? (err as Error).message : msg });
+    }
+
+    if (!providerRes.ok || !providerRes.body) {
+      const body = await providerRes.text().catch(() => "");
+      return reply
+        .status(502)
+        .send({ error: `TTS provider returned ${providerRes.status}`, detail: readProviderErrorDetail(body) });
+    }
+
+    reply.header("Content-Type", "audio/pcm");
+    reply.header("X-Sample-Rate", providerRes.headers.get("x-sample-rate") ?? "24000");
+    // Fastify sends a web stream as it arrives, chunk by chunk.
+    return reply.send(providerRes.body);
   });
 }

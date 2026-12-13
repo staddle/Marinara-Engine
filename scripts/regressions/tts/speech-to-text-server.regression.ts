@@ -73,6 +73,7 @@ try {
   app = Fastify();
   app.decorate("db", db);
   app.setErrorHandler(errorHandler);
+  await app.register(requireServer("@fastify/multipart") as typeof import("@fastify/multipart").default);
   await app.register(speechToTextRoutes, { prefix: "/api/speech-to-text" });
   await app.register(adminRoutes, { prefix: "/api/admin" });
   const getConfig = () => app!.inject({ method: "GET", url: "/api/speech-to-text/config" });
@@ -84,11 +85,36 @@ try {
     host.speech!.transcribe(audio, { filename: "call-audio.wav", mimeType: "audio/wav" });
   const clip = createSilentTestClip();
 
+  const uploadClip = (bytes: Uint8Array, type = "audio/webm;codecs=opus") => {
+    const boundary = "marinara-fixture-boundary";
+    const head = `--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="recording.webm"\r\nContent-Type: ${type}\r\n\r\n`;
+    return app!.inject({
+      method: "POST",
+      url: "/api/speech-to-text/transcribe",
+      headers: { "content-type": `multipart/form-data; boundary=${boundary}` },
+      payload: Buffer.concat([Buffer.from(head), Buffer.from(bytes), Buffer.from(`\r\n--${boundary}--\r\n`)]),
+    });
+  };
+
+  // Settings saved under push-to-talk's legacy key move over once, key and all, and the legacy copy goes.
+  const { encryptApiKey } = await import("../../../packages/server/src/utils/crypto.js");
+  await settings.set(
+    "stt",
+    JSON.stringify({ enabled: true, baseUrl: `${base}/v1`, apiKey: encryptApiKey(SECRET), model: "", language: "" }),
+  );
+  const migrated = await loadSpeechToTextConfig(db);
+  assert.equal(migrated.enabled, true);
+  assert.equal(migrated.apiKey, SECRET, "the legacy key is still readable");
+  assert.equal(await settings.get("stt"), null, "the legacy copy is removed");
+  assert.ok(await settings.get(SPEECH_TO_TEXT_SETTINGS_KEY), "the settings now live under the current key");
+  await settings.remove(SPEECH_TO_TEXT_SETTINGS_KEY);
+
   // Nothing set: Calls keep Local Whisper, and the host never reaches a server.
   const initial = await getConfig();
   assert.equal(initial.statusCode, 200);
   assert.deepEqual(initial.json(), { enabled: false, baseUrl: "", apiKey: "", model: "", language: "" });
   assert.equal(await transcribe(clip), null);
+  assert.equal((await uploadClip(clip)).statusCode, 400, "push-to-talk is refused while the server is off");
   assert.equal(requests.length, 0);
 
   // The key is stored encrypted and only ever returned masked; sending the mask back keeps it.
@@ -144,6 +170,12 @@ try {
   assert.match(testRequest.body, /name="language"\r\n\r\npl\r\n/u);
   assert.match(testRequest.body, /name="response_format"\r\n\r\njson\r\n/u);
 
+  // Push-to-talk uploads the browser's recording and gets the trimmed transcript; the codec suffix is dropped.
+  const uploaded = await uploadClip(clip);
+  assert.equal(uploaded.statusCode, 200, uploaded.body);
+  assert.deepEqual(uploaded.json(), { text: "Cześć, jak się masz?" });
+  assert.match(requests.at(-1)!.body, /filename="recording\.webm"\r\nContent-Type: audio\/webm\r\n/u);
+
   // Packages reach the saved server through the host and get the trimmed transcript.
   assert.equal(await transcribe(clip), "Cześć, jak się masz?");
   assert.match(requests.at(-1)!.body, /filename="call-audio\.wav"/u);
@@ -174,6 +206,10 @@ try {
   assert.match(failed.json().error, /answered 401: Invalid API key/u);
   assert.ok(!failed.body.includes(SECRET));
   await assert.rejects(transcribe(clip), /answered 401/u);
+  const refusedUpload = await uploadClip(clip);
+  assert.equal(refusedUpload.statusCode, 502);
+  assert.match(refusedUpload.json().error, /answered 401/u);
+  assert.ok(!refusedUpload.body.includes(SECRET));
 
   // Other private addresses need the opt-in, and the refusal names it; the server on this machine does not.
   const config = await loadSpeechToTextConfig(db);
@@ -237,4 +273,6 @@ try {
   rmSync(dataDir, { recursive: true, force: true });
 }
 
-console.info("Speech to Text: masked keys, OpenAI-style uploads, host transcription, URL policy and limits hold.");
+console.info(
+  "Speech to Text: legacy migration, masked keys, OpenAI-style uploads, push-to-talk and host transcription, URL policy and limits hold.",
+);

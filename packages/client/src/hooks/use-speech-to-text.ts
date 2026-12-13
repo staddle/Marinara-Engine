@@ -41,3 +41,14 @@ export function useTestSpeechToText() {
     mutationFn: () => api.post<{ ok: true }>("/speech-to-text/test", {}),
   });
 }
+
+/** Uploads a recorded clip to the saved server and resolves its transcript. */
+export function useTranscribeAudio() {
+  return useMutation({
+    mutationFn: (blob: Blob) => {
+      const formData = new FormData();
+      formData.append("file", blob, blob.type.includes("wav") ? "recording.wav" : "recording.webm");
+      return api.upload<{ text: string }>("/speech-to-text/transcribe", formData);
+    },
+  });
+}

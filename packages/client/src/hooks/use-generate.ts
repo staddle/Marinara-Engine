@@ -1295,6 +1295,7 @@ export function useGenerate() {
   const setStreamBuffer = useChatStore((s) => s.setStreamBuffer);
   const setStreamedMessageId = useChatStore((s) => s.setStreamedMessageId);
   const clearStreamBuffer = useChatStore((s) => s.clearStreamBuffer);
+  const appendTTSStreamBuffer = useChatStore((s) => s.appendTTSStreamBuffer);
   const appendThinkingBuffer = useChatStore((s) => s.appendThinkingBuffer);
   const clearThinkingBuffer = useChatStore((s) => s.clearThinkingBuffer);
   const setRegenerateMessageId = useChatStore((s) => s.setRegenerateMessageId);
@@ -1727,6 +1728,10 @@ export function useGenerate() {
           startTypewriter();
         } else {
           fullBuffer = normalizeLineBreakSpacing(fullBuffer + normalizedChunk);
+          // Modes that withhold the raw stream from the visible bubble (Conversation)
+          // still need incremental TTS fed from true token arrival, not the eventual
+          // staged reveal — mirror the raw text here without touching what renders.
+          if (streamingEnabled) appendTTSStreamBuffer(normalizedChunk, params.chatId);
         }
       };
       const flushLeadingSpeakerPrefix = () => {
@@ -3987,6 +3992,7 @@ export function useGenerate() {
       setStreamBuffer,
       setStreamedMessageId,
       clearStreamBuffer,
+      appendTTSStreamBuffer,
       appendThinkingBuffer,
       clearThinkingBuffer,
       setRegenerateMessageId,

@@ -24,6 +24,9 @@ A voice service is the service that makes the audio. Marinara supports these:
 - **ElevenLabs**: the ElevenLabs voice service.
 - **PocketTTS**: a free voice server you run on your own computer.
 - **xAI Voice**: xAI's voice service.
+- **audio.cpp**: a voice server you run yourself that clones a voice from a reference clip.
+- **Fish Audio**: Fish Audio's cloud voices and voice cloning.
+- **SGLang Omni (Higgs TTS)**: a server you run yourself for Boson AI's Higgs TTS models, which starts speaking while it is still making the audio.
 
 Marinara keeps a separate saved profile for each voice service: its key, address, model, voices and parameters. Switching services restores that service's earlier setup. A service you have not set up starts with defaults.
 
@@ -50,18 +53,37 @@ The **Add account** window asks for the key or address only. To change them late
 2. Paste your key into **API key**. To keep an existing key, leave the masked dots. To remove it, clear the field.
 3. Pick the model, or type another model ID your service supports.
 
-| Voice service     | Default address             | Default model            | Default voice           |
-| ----------------- | --------------------------- | ------------------------ | ----------------------- |
-| OpenAI-compatible | `https://api.openai.com/v1` | `tts-1`                  | `alloy`                 |
-| ElevenLabs        | `https://api.elevenlabs.io` | `eleven_multilingual_v2` | none, you must pick one |
-| PocketTTS         | `http://localhost:8000`     | `pocket-tts`             | `alba`                  |
-| xAI Voice         | `https://api.x.ai/v1`       | `grok-tts`               | `eve`                   |
+| Voice service     | Default address             | Default model                   | Default voice           |
+| ----------------- | --------------------------- | ------------------------------- | ----------------------- |
+| OpenAI-compatible | `https://api.openai.com/v1` | `tts-1`                         | `alloy`                 |
+| ElevenLabs        | `https://api.elevenlabs.io` | `eleven_multilingual_v2`        | none, you must pick one |
+| PocketTTS         | `http://localhost:8000`     | `pocket-tts`                    | `alba`                  |
+| xAI Voice         | `https://api.x.ai/v1`       | `grok-tts`                      | `eve`                   |
+| audio.cpp         | `http://localhost:8081/v1`  | `fish_audio`                    | none, see below         |
+| Fish Audio        | `https://api.fish.audio`    | `s2-pro`                        | none, see below         |
+| SGLang Omni       | `http://localhost:8000`     | `bosonai/higgs-audio-v3-tts-4b` | `default`               |
 
 For **ElevenLabs**, the model list loads the speech models your account can use. Pick a normal speech model. Model IDs that contain `ttv` are voice-design models that cannot read text. If you pick one, playback fails with an error telling you to use a speech model.
 
 ### PocketTTS
 
 PocketTTS is not built into Marinara. Install [the official PocketTTS server](https://github.com/kyutai-labs/pocket-tts) separately and start it with `uvx pocket-tts serve`. Marinara does not download or manage it. The official server uses `http://localhost:8000`. Leave **Address** on that unless you changed the host or port. Marinara detects the official multipart `/tts` API. Custom URLs for the [OpenAI-compatible PocketTTS wrapper](https://github.com/teddybear082/pocket-tts-openai_streaming_server) still work.
+
+### audio.cpp, Fish Audio and SGLang Omni
+
+These are not built into Marinara. audio.cpp and SGLang Omni are servers you run yourself. Fish Audio is a cloud service that needs an API key. Add one in **Connections** with **Add**, then **Voice**, and pick it for the **Voice** job. Each finds the voice to clone differently, and you set that in **Voice settings** (the gear beside **Voice** on the **Jobs** page):
+
+- **audio.cpp** needs a **Voice Reference Path**: where the reference clip is on the computer that runs audio.cpp. It is not uploaded through Marinara.
+- **Fish Audio** needs a **Voice Reference ID**: the ID of a voice already in your Fish Audio account.
+- **SGLang Omni** can use an uploaded **Reference Clip**. Leave it empty to use the model's own voice.
+
+audio.cpp and SGLang Omni also use **Reference Transcript**: the exact words spoken in the reference clip.
+
+SGLang Omni streams its audio, so a line starts playing before it is finished. The other services send each line as one finished clip.
+
+### Voice cloning with an OpenAI-compatible server
+
+An OpenAI-compatible server that clones voices (it answers at `/audio/speech/clone`) can read with a voice made from your own clip. Pick **🎙️ Voice Cloning (reference clip)** as a voice: for all characters, one character, the narrator or the NPC pools. Then upload a **Reference Clip** (WAV, MP3, OGG, FLAC, M4A or WebM, up to 25 MB) and type its **Reference Transcript** in **Voice settings**. Every place that uses Voice Cloning shares that one clip and transcript.
 
 ### Your own speech server
 
@@ -211,7 +233,7 @@ If the voice mispronounces a character or persona name, add a **Phonetic name** 
 - **No voices in the list**: check that the **Voice** row has a model and a valid key, then click **Refresh voices from provider**. The official PocketTTS server uses Marinara's built-in list. For a compatible PocketTTS wrapper, check that `<Base URL>/v1/voices` responds.
 - **ElevenLabs will not speak**: pick a real voice, not the "Select an ElevenLabs voice" placeholder. Check that the voice model is a speech model, not a voice-design model whose ID contains `ttv`.
 - **A line stops with "No audio after 60 s"**: the voice server needs more time. Raise **Request timeout (seconds)** where the message says. See [Request timeout](#request-timeout).
-- **A self-hosted server on a local address is blocked**: turn on `TTS_LOCAL_URLS_ENABLED` in `.env`. It lets Marinara reach a local or private address for ElevenLabs-style servers. PocketTTS and OpenAI-compatible servers, such as an **Own speech server**, do not need it. See [Server Configuration Reference](../CONFIGURATION.md).
+- **A self-hosted server on a local address is blocked**: turn on `TTS_LOCAL_URLS_ENABLED` in `.env`. It lets Marinara reach a local or private address for ElevenLabs-style servers. PocketTTS, audio.cpp, SGLang Omni and OpenAI-compatible servers, such as an **Own speech server**, do not need it. See [Server Configuration Reference](../CONFIGURATION.md).
 - **Test fast**: click **Preview** in **Voice settings** to hear a short sample with your current settings.
 
 ## Reference: music, sound effects and Gacha Forge

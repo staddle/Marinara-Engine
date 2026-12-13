@@ -77,7 +77,15 @@ export function defaultDecisionStateTokens(source: string | null | undefined): n
 }
 
 /** Audio backends an audio connection can target (the former TTS sources). */
-export const AUDIO_GENERATION_SOURCES = ["openai", "elevenlabs", "pockettts", "xai"] as const;
+export const AUDIO_GENERATION_SOURCES = [
+  "openai",
+  "elevenlabs",
+  "pockettts",
+  "xai",
+  "audio_cpp",
+  "fish_audio",
+  "sglang_omni",
+] as const;
 export type AudioGenerationSource = (typeof AUDIO_GENERATION_SOURCES)[number];
 
 /** Each audio source's name and the base URL / model / voice a new audio connection starts with. */
@@ -115,6 +123,28 @@ export const AUDIO_SOURCE_OPTIONS: Array<{
     defaultBaseUrl: "https://api.x.ai/v1",
     defaultModel: "grok-tts",
     defaultVoice: "eve",
+  },
+  // Voice cloning servers: the reference clip, its transcript and their IDs are set on the Text to Speech card.
+  {
+    id: "audio_cpp",
+    name: "audio.cpp",
+    defaultBaseUrl: "http://localhost:8081/v1",
+    defaultModel: "fish_audio",
+    defaultVoice: "",
+  },
+  {
+    id: "fish_audio",
+    name: "Fish Audio",
+    defaultBaseUrl: "https://api.fish.audio",
+    defaultModel: "s2-pro",
+    defaultVoice: "",
+  },
+  {
+    id: "sglang_omni",
+    name: "SGLang Omni (Higgs TTS)",
+    defaultBaseUrl: "http://localhost:8000",
+    defaultModel: "bosonai/higgs-audio-v3-tts-4b",
+    defaultVoice: "default",
   },
 ];
 /** Music and sound effects are independent of the character's speech connection. */

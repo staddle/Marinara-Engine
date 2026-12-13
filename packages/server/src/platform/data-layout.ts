@@ -18,6 +18,7 @@ const BACKED_UP_FOLDERS = {
   gameAssets: "game-assets",
   customEmojis: "custom-emojis",
   customStickers: "custom-stickers",
+  ttsCloneReferences: "tts-clone-references",
   notificationSounds: "notification-sounds",
   lorebookImages: "lorebooks/images",
   promptImages: "prompts/images",

@@ -4,7 +4,12 @@
 import { Suspense, lazy } from "react";
 import type { useTranslation } from "react-i18next";
 import { Camera, FolderOpen, Plus, RefreshCw, Settings2, Sparkles, Trash2 } from "lucide-react";
-import { STORYBOARD_AGENT_ID, customAgentHasCapability, parseAgentSettingsRecord } from "@marinara-engine/shared";
+import {
+  STORYBOARD_AGENT_ID,
+  customAgentHasCapability,
+  isConversationCommandToggleOn,
+  parseAgentSettingsRecord,
+} from "@marinara-engine/shared";
 import {
   AgentCategorySection,
   AgentDefaultStatus,
@@ -123,7 +128,10 @@ export function createAgentSettingsRenderers(agents: ChatAgents, drawer: AgentSe
     agentWriteApprovalRequired,
     avatarLayoutActive,
     avatarSettingsOrder,
+    availableConversationCommandOptions,
     builtInAgentCards,
+    conversationCommandToggles,
+    conversationCommandsEnabled,
     characterMusicFolder,
     chatCustomMusicFolder,
     chatMusicFolder,
@@ -750,7 +758,15 @@ export function createAgentSettingsRenderers(agents: ChatAgents, drawer: AgentSe
   };
 
   const renderHapticSettingsCard = () => {
-    if (!metadata.enableAgents || !builtInAgentCards.haptic.active) return null;
+    // Roleplay/Game gate this on the installed-agent picker (activeAgentIds); Conversation
+    // has no such picker and instead turns its Haptics command on in the command toggle
+    // grid, which never adds "haptic" to activeAgentIds, so the card needs a second check.
+    const conversationHapticEnabled =
+      chatMode === "conversation" &&
+      conversationCommandsEnabled &&
+      availableConversationCommandOptions.some((option) => option.id === "haptic") &&
+      isConversationCommandToggleOn(conversationCommandToggles, "haptic");
+    if (!((metadata.enableAgents && builtInAgentCards.haptic.active) || conversationHapticEnabled)) return null;
 
     return (
       <AgentSettingsCard

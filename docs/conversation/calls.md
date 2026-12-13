@@ -54,12 +54,12 @@ If a character has no voice Marinara can resolve, that character is text only fo
 
 When **Call Audio Pipeline** is on, the **Audio input mode** list appears. If you are unsure, keep the default.
 
-| Mode | What it does |
-| --- | --- |
-| **Mic recording + Local Whisper** (default) | Records while you are unmuted, ignores silence and turns your speech into text on your own computer. Best for Firefox. |
-| **Browser speech recognition** | Uses the speech tool built into your browser. Support varies. Marinara falls back to Local Whisper when it is missing. |
-| **Manual system dictation** | Only puts the cursor in the call text box so your operating system's dictation can type there. Marinara does not record. |
-| **Provider-native audio/video** | Sends your recorded audio or video straight to the model, if the model accepts media. |
+| Mode                                        | What it does                                                                                                             |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| **Mic recording + Local Whisper** (default) | Records while you are unmuted, ignores silence and turns your speech into text on your own computer. Best for Firefox.   |
+| **Browser speech recognition**              | Uses the speech tool built into your browser. Support varies. Marinara falls back to Local Whisper when it is missing.   |
+| **Manual system dictation**                 | Only puts the cursor in the call text box so your operating system's dictation can type there. Marinara does not record. |
+| **Provider-native audio/video**             | Sends your recorded audio or video straight to the model, if the model accepts media.                                    |
 
 The camera and screen buttons need **Camera and screen input** on and work only in **Provider-native audio/video** mode. In other modes they show but stay disabled.
 
@@ -77,14 +77,14 @@ The stage shows one tile per participant, your persona and each available charac
 
 The call composer has a **Message in call** box, **Send**, an emoji, GIF and sticker picker and a quick model switcher. File attachments are not supported in call chat.
 
-| Control | What it does |
-| --- | --- |
-| Microphone | Mutes or unmutes you. The tooltip changes with the mode, for example **Unmute microphone with Local Whisper**. |
-| **Turn camera on** / **Turn camera off** | Provider-native audio/video mode with **Camera and screen input** on only. |
-| **Share screen** / **Stop sharing screen** | Same rule as the camera. |
-| **Character volume** | A mute button and a 0 to 100 slider. Default 100, saved in the browser. |
-| **Soundboard** | A list of sounds with an **Upload** control. |
-| **End call** | The red hang-up button. |
+| Control                                    | What it does                                                                                                   |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------- |
+| Microphone                                 | Mutes or unmutes you. The tooltip changes with the mode, for example **Unmute microphone with Local Whisper**. |
+| **Turn camera on** / **Turn camera off**   | Provider-native audio/video mode with **Camera and screen input** on only.                                     |
+| **Share screen** / **Stop sharing screen** | Same rule as the camera.                                                                                       |
+| **Character volume**                       | A mute button and a 0 to 100 slider. Default 100, saved in the browser.                                        |
+| **Soundboard**                             | A list of sounds with an **Upload** control.                                                                   |
+| **End call**                               | The red hang-up button.                                                                                        |
 
 If you stay muted a while you see "You are muted! Remember to unmute yourself first if you want to talk."
 
@@ -141,7 +141,7 @@ If it did not work: on a Lite build of Marinara you see "Local Whisper is disabl
 
 If Local Whisper struggles with your language or accent, send your voice to another speech-to-text server instead. Any server that accepts the OpenAI speech-to-text format (the `/audio/transcriptions` address) works, whether you run it yourself or use a service such as OpenAI or Groq.
 
-1. Open **Connections** and click the gear beside **Dictation** on the **Jobs** page. The **Speech to text** server settings are there. They are hidden while Calls is not installed.
+1. Open **Connections** and click the gear beside **Dictation** on the **Jobs** page. The **Speech to text** server settings are there.
 2. Enter the **Server URL**, for example `http://localhost:8000/v1`.
 3. Enter an **API key** if the server needs one. It is saved encrypted and shown masked.
 4. Enter the **Model** name your server uses. Leave it empty to send `whisper-1`.
@@ -149,7 +149,7 @@ If Local Whisper struggles with your language or accent, send your voice to anot
 6. Click **Test**. Marinara sends a one-second silent clip. You see "The server answered." or "The test failed."
 7. Turn on **Use your own speech-to-text server**.
 
-While it is on, **Mic recording + Local Whisper** sends your speech to this server, and you do not need to download Local Whisper. Your audio goes to that server, so use one you trust.
+While it is on, **Mic recording + Local Whisper** sends your speech to this server, and you do not need to download Local Whisper. The message box also shows a push-to-talk button and a call button, which use this server too, with or without Calls installed. **Call pause tolerance** sets how long you can pause mid-sentence in a voice call before what you said so far is sent. Your audio goes to that server, so use one you trust.
 
 A server on the same computer works as is. A server on another computer in your network is refused unless you set `STT_LOCAL_URLS_ENABLED=true` in `.env` (see [Server Configuration Reference](../CONFIGURATION.md)).
 
@@ -159,17 +159,17 @@ If it did not work: read the message under **Test**. "Could not reach the speech
 
 **Per chat** settings apply to one chat. **Global** settings apply to every Conversation call.
 
-| Setting | Scope | Default |
-| --- | --- | --- |
-| **Audio/Video Calls** | Per chat | Off |
-| **Calls** (command) | Per chat | On |
-| **Generate voice cues in [tags]** | Per chat | On |
-| **Call Audio Pipeline** | Global | Off |
-| **Audio input mode** | Global | Mic recording + Local Whisper |
-| **Camera and screen input** | Global | Off |
-| **Character video presence** | Global | Off |
-| **Automatic video clips generation** | Global | Off |
-| **Custom clips** | Global | Off |
+| Setting                              | Scope    | Default                       |
+| ------------------------------------ | -------- | ----------------------------- |
+| **Audio/Video Calls**                | Per chat | Off                           |
+| **Calls** (command)                  | Per chat | On                            |
+| **Generate voice cues in [tags]**    | Per chat | On                            |
+| **Call Audio Pipeline**              | Global   | Off                           |
+| **Audio input mode**                 | Global   | Mic recording + Local Whisper |
+| **Camera and screen input**          | Global   | Off                           |
+| **Character video presence**         | Global   | Off                           |
+| **Automatic video clips generation** | Global   | Off                           |
+| **Custom clips**                     | Global   | Off                           |
 
 A global setting changed in one chat changes for every Conversation call. **Generate voice cues in [tags]** asks the model to add short cues such as `[whispering]`, `[laughing]` or `[sighs]` inside spoken lines. They shape how TTS reads the line and help pick reaction clips. Turn it off to keep spoken lines plain.
 
@@ -185,15 +185,15 @@ When a call ends, a card appears in the Conversation. Its title is **Call Starte
 
 ## Troubleshooting
 
-| Symptom | Fix |
-| --- | --- |
-| Characters cannot hear me | Confirm **Call Audio Pipeline** is on and your browser allows the microphone for the Marinara page. On Firefox, or if browser speech does not work, download Local Whisper and use **Mic recording + Local Whisper**. |
-| The browser speech option does nothing | Firefox lacks the Web Speech recognition that Chromium and Safari browsers have. Use **Mic recording + Local Whisper**, or **Manual system dictation**. |
-| A character types instead of speaking | Check your Text to Speech settings and voice assignments. See [Text to Speech (TTS) Setup](../media/tts-setup.md). |
-| The model misunderstands my speech | Try **Whisper Base (Multilingual)**, reduce noise, or use **Provider-native audio/video** if your model supports it. For a language Whisper handles poorly, [use your own speech-to-text server](#use-your-own-speech-to-text-server) and set its **Language**. |
-| The camera or screen button is disabled | Use **Provider-native audio/video** mode and turn on **Camera and screen input**. Your model must also accept camera or screen input. |
-| A character stops replying mid-call | Check the model account for the chat, then send a message in the call chat again. |
-| The call does not work on my phone | The call chat opens with **Open call chat**. For speech, confirm TTS is set up. For the microphone, the same Local Whisper and permission steps apply. |
+| Symptom                                 | Fix                                                                                                                                                                                                                                                             |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Characters cannot hear me               | Confirm **Call Audio Pipeline** is on and your browser allows the microphone for the Marinara page. On Firefox, or if browser speech does not work, download Local Whisper and use **Mic recording + Local Whisper**.                                           |
+| The browser speech option does nothing  | Firefox lacks the Web Speech recognition that Chromium and Safari browsers have. Use **Mic recording + Local Whisper**, or **Manual system dictation**.                                                                                                         |
+| A character types instead of speaking   | Check your Text to Speech settings and voice assignments. See [Text to Speech (TTS) Setup](../media/tts-setup.md).                                                                                                                                              |
+| The model misunderstands my speech      | Try **Whisper Base (Multilingual)**, reduce noise, or use **Provider-native audio/video** if your model supports it. For a language Whisper handles poorly, [use your own speech-to-text server](#use-your-own-speech-to-text-server) and set its **Language**. |
+| The camera or screen button is disabled | Use **Provider-native audio/video** mode and turn on **Camera and screen input**. Your model must also accept camera or screen input.                                                                                                                           |
+| A character stops replying mid-call     | Check the model account for the chat, then send a message in the call chat again.                                                                                                                                                                               |
+| The call does not work on my phone      | The call chat opens with **Open call chat**. For speech, confirm TTS is set up. For the microphone, the same Local Whisper and permission steps apply.                                                                                                          |
 
 ## Related guides
 

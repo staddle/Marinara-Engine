@@ -227,6 +227,23 @@ interface ChatState {
   streamBuffer: string;
   /** Per-chat stream text for active generations, so switching chats does not lose in-flight UI state. */
   streamBuffers: Map<string, string>;
+  /**
+   * Raw generated text as it actually arrives from the model, independent of `streamBuffer`.
+   * Conversation mode intentionally withholds the raw stream from `streamBuffer` (it reveals
+   * replies in staged bubble parts instead), which left incremental TTS with nothing to read
+   * from until the whole message was saved. This buffer always tracks true token arrival so
+   * TTS can start speaking finished sentences early in every mode, without changing what the
+   * chat surface itself renders.
+   */
+  ttsStreamBuffer: string;
+  /** Per-chat mirror of `ttsStreamBuffer`, so switching chats does not lose in-flight state. */
+  ttsStreamBuffers: Map<string, string>;
+  /**
+   * Chat with an active Call Mode voice session, or null. Lets the TTS autoplay
+   * effects speak replies during a call regardless of the per-mode autoplay
+   * toggles, which govern typed chatting only.
+   */
+  activeCallChatId: string | null;
   /** Original text and target for in-place Roleplay continuations, retained across chat switches. */
   continuationStreams: Map<string, ContinuationStream>;
   /** Persisted assistant row currently represented by each chat's live streaming row. */
@@ -315,7 +332,10 @@ interface ChatState {
   stopGeneration: (chatId?: string) => void;
   appendStreamBuffer: (text: string, chatId?: string) => void;
   setStreamBuffer: (text: string, chatId?: string) => void;
+  /** Also clears the chat's TTS mirror (`ttsStreamBuffer`), which shares the stream's lifetime. */
   clearStreamBuffer: (chatId?: string) => void;
+  appendTTSStreamBuffer: (text: string, chatId?: string) => void;
+  setActiveCallChatId: (chatId: string | null) => void;
   appendThinkingBuffer: (text: string, chatId?: string) => void;
   setThinkingBuffer: (text: string, chatId?: string) => void;
   clearThinkingBuffer: (chatId?: string) => void;
@@ -407,6 +427,9 @@ export const useChatStore = create<ChatState>()(
     mariDraftByChatId: new Map(),
     streamBuffer: "",
     streamBuffers: new Map(),
+    ttsStreamBuffer: "",
+    ttsStreamBuffers: new Map(),
+    activeCallChatId: null,
     continuationStreams: new Map(),
     streamedMessageIds: new Map(),
     pendingVnReplies: new Map(),
@@ -494,7 +517,8 @@ export const useChatStore = create<ChatState>()(
         // Clearing it would cause a black flash and wipe the background for new chats.
         // Restore per-chat typing/delayed indicators for the newly active chat
         if (id) {
-          const { perChatTyping, perChatDelayed, abortControllers, streamBuffers, thinkingBuffers } = get();
+          const { perChatTyping, perChatDelayed, abortControllers, streamBuffers, ttsStreamBuffers, thinkingBuffers } =
+            get();
           const typing = perChatTyping.get(id) ?? null;
           const delayed = perChatDelayed.get(id) ?? null;
           // If this chat has an active generation, restore streaming state so the
@@ -506,6 +530,7 @@ export const useChatStore = create<ChatState>()(
             isStreaming: hasActiveGeneration,
             streamingChatId: hasActiveGeneration ? id : null,
             streamBuffer: hasActiveGeneration ? (streamBuffers.get(id) ?? "") : "",
+            ttsStreamBuffer: hasActiveGeneration ? (ttsStreamBuffers.get(id) ?? "") : "",
             thinkingBuffer: hasActiveGeneration ? (thinkingBuffers.get(id) ?? "") : "",
           });
         } else {
@@ -515,6 +540,7 @@ export const useChatStore = create<ChatState>()(
             isStreaming: false,
             streamingChatId: null,
             streamBuffer: "",
+            ttsStreamBuffer: "",
             thinkingBuffer: "",
           });
         }
@@ -645,17 +671,42 @@ export const useChatStore = create<ChatState>()(
     clearStreamBuffer: (chatId) =>
       set((state) => {
         const targetChatId = chatId ?? state.streamingChatId ?? state.activeChatId ?? "";
-        if (!targetChatId) return { streamBuffer: "", streamBuffers: new Map(), continuationStreams: new Map() };
+        // The TTS mirror shares the stream's lifetime, so it is cleared with it.
+        if (!targetChatId) {
+          return {
+            streamBuffer: "",
+            streamBuffers: new Map(),
+            continuationStreams: new Map(),
+            ttsStreamBuffer: "",
+            ttsStreamBuffers: new Map(),
+          };
+        }
         const buffers = new Map(state.streamBuffers);
         buffers.delete(targetChatId);
         const continuations = new Map(state.continuationStreams);
         continuations.delete(targetChatId);
+        const ttsBuffers = new Map(state.ttsStreamBuffers);
+        ttsBuffers.delete(targetChatId);
         return {
           streamBuffers: buffers,
           continuationStreams: continuations,
-          ...(state.activeChatId === targetChatId ? { streamBuffer: "" } : {}),
+          ttsStreamBuffers: ttsBuffers,
+          ...(state.activeChatId === targetChatId ? { streamBuffer: "", ttsStreamBuffer: "" } : {}),
         };
       }),
+    appendTTSStreamBuffer: (text, chatId) =>
+      set((state) => {
+        const targetChatId = chatId ?? state.streamingChatId ?? state.activeChatId ?? "";
+        if (!targetChatId) return { ttsStreamBuffer: state.ttsStreamBuffer + text };
+        const nextText = (state.ttsStreamBuffers.get(targetChatId) ?? "") + text;
+        const buffers = new Map(state.ttsStreamBuffers);
+        buffers.set(targetChatId, nextText);
+        return {
+          ttsStreamBuffers: buffers,
+          ...(state.activeChatId === targetChatId ? { ttsStreamBuffer: nextText } : {}),
+        };
+      }),
+    setActiveCallChatId: (chatId) => set({ activeCallChatId: chatId }),
     appendThinkingBuffer: (text, chatId) =>
       set((state) => {
         const targetChatId = chatId ?? state.streamingChatId ?? state.activeChatId ?? "";
@@ -1104,6 +1155,9 @@ export const useChatStore = create<ChatState>()(
         mariPhaseByChatId: new Map(),
         streamBuffer: "",
         streamBuffers: new Map(),
+        ttsStreamBuffer: "",
+        ttsStreamBuffers: new Map(),
+        activeCallChatId: null,
         continuationStreams: new Map(),
         streamedMessageIds: new Map(),
         pendingVnReplies: new Map(),

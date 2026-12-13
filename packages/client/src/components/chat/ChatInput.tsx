@@ -10,6 +10,7 @@ import {
   Sparkles,
   WandSparkles,
   Swords,
+  Phone,
 } from "lucide-react";
 import { toast } from "sonner";
 import { toastError } from "../../lib/error-text";
@@ -31,6 +32,11 @@ import { ImpersonateDraftStrip } from "./ImpersonateDraftStrip";
 import { useUIStore } from "../../stores/ui.store";
 import { useSidecarStore } from "../../stores/sidecar.store";
 import { useGenerate } from "../../hooks/use-generate";
+import { prepareImageAttachment } from "../../lib/chat-attachment-images";
+import { useSpeechToTextConfig, useTranscribeAudio } from "../../hooks/use-speech-to-text";
+import { useCallVoiceSession } from "../../hooks/use-call-voice-session";
+import { useCallCameraSession } from "../../hooks/use-call-camera-session";
+import { ttsService } from "../../lib/tts-service";
 import { useCommitSpatialOwnerTurn } from "../../hooks/use-spatial-context";
 import { useApplyRegex } from "../../hooks/use-apply-regex";
 import { useInstalledCapabilityPackages } from "../../hooks/use-capability-packages";
@@ -69,6 +75,8 @@ import { isGenerationSendBlocked, isIosWebKitBrowser } from "../../lib/generatio
 import { requestChatScrollToBottom } from "../../lib/chat-scroll-events";
 import { EmojiPicker } from "../ui/EmojiPicker";
 import { SpeechToTextButton } from "../ui/SpeechToTextButton";
+import { PushToTalkButton } from "../ui/PushToTalkButton";
+import { CallModeBar, type CallModePhase } from "./CallModeBar";
 import { QuickConnectionSwitcher } from "./QuickConnectionSwitcher";
 import { ComposerMenu } from "./composer/ComposerMenu";
 import { ComposerCommandForm } from "./composer/ComposerCommandForm";
@@ -117,6 +125,21 @@ const submittedDrafts = createSubmittedDraftHold({
   set: (chatId, text) => useChatStore.getState().setInputDraft(chatId, text),
   clear: (chatId) => useChatStore.getState().clearInputDraft(chatId),
 });
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Call Mode shouldn't reopen the mic while the character's reply is still being spoken (mic
+ * pickup of the device's own TTS playback). Autoplay kicks in asynchronously after streaming
+ * ends, so wait a grace period for it to start, then wait for it to finish (a no-op if autoplay
+ * is off, since ttsService never leaves "idle" in that case).
+ */
+async function waitForTTSSettle(): Promise<void> {
+  await sleep(400);
+  while (ttsService.getState() === "loading" || ttsService.getState() === "playing") {
+    await sleep(150);
+  }
+}
 
 interface ChatInputProps {
   mode?: "conversation" | "roleplay";
@@ -191,6 +214,7 @@ export const ChatInput = memo(function ChatInput({
   const heldDeleteResizeRef = useRef<HTMLTextAreaElement | null>(null);
   const hasInputRef = useRef(false);
   const activeChatId = useChatStore((s) => s.activeChatId);
+  const setActiveCallChatId = useChatStore((s) => s.setActiveCallChatId);
   const notifyTooLarge = useCallback(
     (fileName: string) => toast.error(localizeUi("ui.chat.chatinput.value1IsTooLargeMax20Mb", { value1: fileName })),
     [localizeUi],
@@ -317,6 +341,17 @@ export const ChatInput = memo(function ChatInput({
   const impersonateResult = useUIStore((s) => s.impersonateResult);
   const customQuickReplies = useUIStore((s) => s.customQuickReplies);
   const speechToTextEnabled = useUIStore((s) => s.speechToTextEnabled);
+  const { data: sttConfig } = useSpeechToTextConfig();
+  const pushToTalkEnabled = sttConfig?.enabled === true && Boolean(sttConfig.baseUrl);
+  const transcribeAudio = useTranscribeAudio();
+  const [callActive, setCallActive] = useState(false);
+  const [callPhase, setCallPhase] = useState<CallModePhase>("listening");
+  const [callMuted, setCallMuted] = useState(false);
+  const [cameraEnabled, setCameraEnabled] = useState(false);
+  const cameraEnabledRef = useRef(false);
+  useEffect(() => {
+    cameraEnabledRef.current = cameraEnabled;
+  }, [cameraEnabled]);
   const quoteFormat = useUIStore((s) => s.quoteFormat);
   const createMessage = useCreateMessage(activeChatId);
   const commitSpatialOwnerTurn = useCommitSpatialOwnerTurn();
@@ -1785,6 +1820,140 @@ export const ChatInput = memo(function ChatInput({
     [activeChatId, quoteFormat, setInputDraft, syncInputState],
   );
 
+  const handleVoiceMessage = useCallback(
+    (transcript: string) => {
+      if (!activeChatId || isInputBusy) return;
+      void (async () => {
+        try {
+          await generateWithNarrativeDirector({
+            chatId: activeChatId,
+            connectionId: null,
+            userMessage: transcript,
+          });
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : "Generation failed";
+          toast.error(msg);
+        }
+      })();
+    },
+    [activeChatId, generateWithNarrativeDirector, isInputBusy],
+  );
+
+  const handleCallCameraError = useCallback((message: string) => {
+    toast.error(message);
+    setCameraEnabled(false);
+  }, []);
+
+  const cameraSession = useCallCameraSession({ onError: handleCallCameraError });
+  const {
+    start: startCallCameraSession,
+    stop: stopCallCameraSession,
+    captureFrame: captureCallCameraFrame,
+  } = cameraSession;
+
+  const handleCallUtterance = useCallback(
+    (blob: Blob) => {
+      if (!activeChatId) return;
+      setCallPhase("thinking");
+      const framePromise = cameraEnabledRef.current ? captureCallCameraFrame() : Promise.resolve(null);
+      void (async () => {
+        try {
+          const [{ text }, frame] = await Promise.all([transcribeAudio.mutateAsync(blob), framePromise]);
+          const trimmed = text.trim();
+          if (trimmed) {
+            setCallPhase("speaking");
+            let callAttachments: Array<{ type: string; data: string; filename: string; name: string }> | undefined;
+            if (frame) {
+              try {
+                const prepared = await prepareImageAttachment(frame, "camera.jpg");
+                callAttachments = [
+                  { type: prepared.type, data: prepared.data, filename: prepared.name, name: prepared.name },
+                ];
+              } catch {
+                // Skip the frame rather than fail the whole turn over an image encode error.
+              }
+            }
+            try {
+              await generateWithNarrativeDirector({
+                chatId: activeChatId,
+                connectionId: null,
+                userMessage: trimmed,
+                ...(callAttachments ? { attachments: callAttachments } : {}),
+              });
+            } catch (error) {
+              toast.error(
+                error instanceof Error ? error.message : localizeUi("ui.game.gamenarration.generationFailed"),
+              );
+            }
+            await waitForTTSSettle();
+          }
+        } catch (error) {
+          toast.error(error instanceof Error ? error.message : localizeUi("ui.chat.chatinput.transcriptionFailed"));
+        } finally {
+          setCallPhase("listening");
+        }
+      })();
+    },
+    [activeChatId, captureCallCameraFrame, generateWithNarrativeDirector, localizeUi, transcribeAudio],
+  );
+
+  const handleCallVoiceError = useCallback((message: string) => {
+    toast.error(message);
+    setCallActive(false);
+  }, []);
+
+  const callModeSilenceMs = useUIStore((s) => s.callModeSilenceMs);
+  const callVoiceSession = useCallVoiceSession({
+    onUtterance: handleCallUtterance,
+    onError: handleCallVoiceError,
+    paused: callPhase !== "listening",
+    muted: callMuted,
+    silenceMs: callModeSilenceMs,
+  });
+  const { start: startCallVoiceSession, stop: stopCallVoiceSession } = callVoiceSession;
+
+  useEffect(() => {
+    if (!callActive) return;
+    void startCallVoiceSession();
+    return () => stopCallVoiceSession();
+  }, [callActive, startCallVoiceSession, stopCallVoiceSession]);
+
+  // Publish the active call so the TTS autoplay effects speak replies during a
+  // call regardless of the per-mode autoplay toggles. Keyed on callActive so
+  // ending the call, switching chats, and unmounting all clear it.
+  useEffect(() => {
+    if (!callActive || !activeChatId) return;
+    setActiveCallChatId(activeChatId);
+    return () => setActiveCallChatId(null);
+  }, [activeChatId, callActive, setActiveCallChatId]);
+
+  useEffect(() => {
+    if (!callActive || !cameraEnabled) {
+      stopCallCameraSession();
+      return;
+    }
+    void startCallCameraSession();
+    return () => stopCallCameraSession();
+  }, [callActive, cameraEnabled, startCallCameraSession, stopCallCameraSession]);
+
+  useEffect(() => {
+    // End the call automatically if the user switches chats mid-call.
+    return () => setCallActive(false);
+  }, [activeChatId]);
+
+  const handleStartCall = useCallback(() => {
+    setCallPhase("listening");
+    setCallMuted(false);
+    setCameraEnabled(false);
+    setCallActive(true);
+  }, []);
+  const handleEndCall = useCallback(() => {
+    setCallActive(false);
+    setCameraEnabled(false);
+  }, []);
+  const handleToggleCallMute = useCallback(() => setCallMuted((m) => !m), []);
+  const handleToggleCallCamera = useCallback(() => setCameraEnabled((v) => !v), []);
+
   const ensureInputVisible = useCallback(() => {
     if (typeof window === "undefined" || !window.matchMedia(PHONE_LAYOUT_QUERY).matches) return;
     if (isIosWebKitBrowser(navigator.userAgent, navigator.platform, navigator.maxTouchPoints)) return;
@@ -1803,421 +1972,474 @@ export const ChatInput = memo(function ChatInput({
 
   return (
     <div className="mari-chat-input chat-input-container px-3 pb-3">
-      {/* Slash command autocomplete popup */}
-      {completions.length > 0 && (
-        <SlashCommandPopover
-          items={completions.map((cmd) => ({
-            key: cmd.name,
-            usage: getSlashCommandUsage(cmd, localizeUi),
-            description: getSlashCommandDescription(cmd, localizeUi),
-          }))}
-          selectedIndex={selectedCompletion}
-          onPick={(i) => {
-            const cmd = completions[i];
-            if (!cmd) return;
-            if (textareaRef.current) {
-              textareaRef.current.value = `/${cmd.name} `;
-              handleInput();
-              textareaRef.current.focus();
-            }
-            setCompletions([]);
-          }}
+      {callActive ? (
+        <CallModeBar
+          phase={callPhase}
+          voiceState={callVoiceSession.state}
+          muted={callMuted}
+          onToggleMute={handleToggleCallMute}
+          onEndCall={handleEndCall}
+          cameraEnabled={cameraEnabled}
+          onToggleCamera={handleToggleCallCamera}
+          cameraVideoRef={cameraSession.videoRef}
+          onPushToTalkStart={callVoiceSession.beginManualTurn}
+          onPushToTalkEnd={callVoiceSession.endManualTurn}
         />
-      )}
-
-      {/* Feedback toast */}
-      {feedback && <SlashCommandFeedback feedback={feedback} onDismiss={() => setFeedback(null)} className="mb-2" />}
-
-      {impersonateDraft && activeChatId ? (
-        <ImpersonateDraftStrip
-          draft={impersonateDraft}
-          className="mb-2"
-          onStop={() => stopImpersonateDraft(activeChatId)}
-          onRedo={() => redoImpersonateDraft(activeChatId)}
-          onUndo={() => {
-            // An edit still waiting to be saved would put the thrown-away draft back.
-            if (draftTimerRef.current) {
-              clearTimeout(draftTimerRef.current);
-              draftTimerRef.current = null;
-            }
-            heldDeleteDraftRef.current = null;
-            const before = undoImpersonateDraft(activeChatId);
-            const el = textareaRef.current;
-            if (!el) return;
-            el.value = before;
-            resizeChatInputTextarea(el);
-            syncInputState(before);
-            el.focus();
-          }}
-        />
-      ) : null}
-
-      {hierarchicalMapsActive && activeChatId ? (
-        <CapabilityElement
-          packageId="hierarchical-maps"
-          view="runtime"
-          capabilityProps={{
-            chatId: activeChatId,
-            chatMode: mode,
-            disabled: isInputBusy,
-            pendingTransition: pendingSpatialTransition,
-            onPendingTransitionChange: (pending: unknown) => {
-              if (pending && typeof pending === "object") {
-                useChatStore
-                  .getState()
-                  .setPendingSpatialTransition(activeChatId, pending as PendingSpatialTransitionDraft);
-              } else {
-                useChatStore.getState().clearPendingSpatialTransition(activeChatId);
-              }
-            },
-          }}
-        />
-      ) : null}
-
-      {showRoleplayAgentActions && (
-        <div className="flex flex-wrap justify-center gap-2 py-1">
-          {narrativeDirectorActive && (
-            <div ref={pushStoryMenuRef} className="relative">
-              <button
-                type="button"
-                onClick={handlePushStoryClick}
-                disabled={isInputBusy}
-                aria-pressed={pushStoryMode !== null}
-                aria-expanded={pushStoryMenuOpen}
-                aria-haspopup="menu"
-                className={cn(
-                  ROLEPLAY_AGENT_ACTION_BUTTON_CLASS,
-                  pushStoryMode
-                    ? "bg-foreground/10 text-foreground ring-1 ring-foreground/25"
-                    : "text-foreground/50 hover:bg-foreground/10 hover:text-foreground/80",
-                )}
-                title={
-                  pushStoryMode
-                    ? localizeUi("ui.chat.chatinput.disarmTheNarrativeDirectorPush")
-                    : localizeUi("ui.chat.chatinput.chooseHowTheNarrativeDirectorPushesTheStoryIn")
+      ) : (
+        <>
+          {/* Slash command autocomplete popup */}
+          {completions.length > 0 && (
+            <SlashCommandPopover
+              items={completions.map((cmd) => ({
+                key: cmd.name,
+                usage: getSlashCommandUsage(cmd, localizeUi),
+                description: getSlashCommandDescription(cmd, localizeUi),
+              }))}
+              selectedIndex={selectedCompletion}
+              onPick={(i) => {
+                const cmd = completions[i];
+                if (!cmd) return;
+                if (textareaRef.current) {
+                  textareaRef.current.value = `/${cmd.name} `;
+                  handleInput();
+                  textareaRef.current.focus();
                 }
-              >
-                <WandSparkles size="0.875rem" />
-                <span>
-                  {pushStoryMode
-                    ? localizeUi("ui.chat.chatinput.pushStoryValue1", {
-                        value1:
-                          pushStoryMode === "random"
-                            ? localizeUi("ui.chat.chatinput.randomly")
-                            : localizeUi("ui.chat.chatinput.naturally"),
-                      })
-                    : localizeUi("ui.agents.contextinjectionpanel.pushStory")}
-                </span>
-              </button>
-              {pushStoryMenuOpen && (
-                <div
-                  role="menu"
-                  data-chat-input-popup="story"
-                  className="mari-chat-style-surface mari-chat-input-popup absolute bottom-full left-1/2 z-50 mb-2 w-64 -translate-x-1/2 rounded-xl border border-[var(--marinara-chat-chrome-panel-border)] bg-[var(--card)] p-1 shadow-2xl"
-                >
+                setCompletions([]);
+              }}
+            />
+          )}
+
+          {/* Feedback toast */}
+          {feedback && (
+            <SlashCommandFeedback feedback={feedback} onDismiss={() => setFeedback(null)} className="mb-2" />
+          )}
+
+          {impersonateDraft && activeChatId ? (
+            <ImpersonateDraftStrip
+              draft={impersonateDraft}
+              className="mb-2"
+              onStop={() => stopImpersonateDraft(activeChatId)}
+              onRedo={() => redoImpersonateDraft(activeChatId)}
+              onUndo={() => {
+                // An edit still waiting to be saved would put the thrown-away draft back.
+                if (draftTimerRef.current) {
+                  clearTimeout(draftTimerRef.current);
+                  draftTimerRef.current = null;
+                }
+                heldDeleteDraftRef.current = null;
+                const before = undoImpersonateDraft(activeChatId);
+                const el = textareaRef.current;
+                if (!el) return;
+                el.value = before;
+                resizeChatInputTextarea(el);
+                syncInputState(before);
+                el.focus();
+              }}
+            />
+          ) : null}
+
+          {hierarchicalMapsActive && activeChatId ? (
+            <CapabilityElement
+              packageId="hierarchical-maps"
+              view="runtime"
+              capabilityProps={{
+                chatId: activeChatId,
+                chatMode: mode,
+                disabled: isInputBusy,
+                pendingTransition: pendingSpatialTransition,
+                onPendingTransitionChange: (pending: unknown) => {
+                  if (pending && typeof pending === "object") {
+                    useChatStore
+                      .getState()
+                      .setPendingSpatialTransition(activeChatId, pending as PendingSpatialTransitionDraft);
+                  } else {
+                    useChatStore.getState().clearPendingSpatialTransition(activeChatId);
+                  }
+                },
+              }}
+            />
+          ) : null}
+
+          {showRoleplayAgentActions && (
+            <div className="flex flex-wrap justify-center gap-2 py-1">
+              {narrativeDirectorActive && (
+                <div ref={pushStoryMenuRef} className="relative">
                   <button
                     type="button"
-                    role="menuitem"
-                    onClick={() => handleArmPushStory("natural")}
-                    className="flex w-full flex-col items-start gap-0.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-foreground/10"
+                    onClick={handlePushStoryClick}
+                    disabled={isInputBusy}
+                    aria-pressed={pushStoryMode !== null}
+                    aria-expanded={pushStoryMenuOpen}
+                    aria-haspopup="menu"
+                    className={cn(
+                      ROLEPLAY_AGENT_ACTION_BUTTON_CLASS,
+                      pushStoryMode
+                        ? "bg-foreground/10 text-foreground ring-1 ring-foreground/25"
+                        : "text-foreground/50 hover:bg-foreground/10 hover:text-foreground/80",
+                    )}
+                    title={
+                      pushStoryMode
+                        ? localizeUi("ui.chat.chatinput.disarmTheNarrativeDirectorPush")
+                        : localizeUi("ui.chat.chatinput.chooseHowTheNarrativeDirectorPushesTheStoryIn")
+                    }
                   >
-                    <span className="text-sm font-medium text-foreground">
-                      {localizeUi("ui.chat.chatinput.naturally")}
-                    </span>
-                    <span className="text-xs text-foreground/60">
-                      {localizeUi("ui.chat.chatinput.pushTheExistingPlotForward")}
+                    <WandSparkles size="0.875rem" />
+                    <span>
+                      {pushStoryMode
+                        ? localizeUi("ui.chat.chatinput.pushStoryValue1", {
+                            value1:
+                              pushStoryMode === "random"
+                                ? localizeUi("ui.chat.chatinput.randomly")
+                                : localizeUi("ui.chat.chatinput.naturally"),
+                          })
+                        : localizeUi("ui.agents.contextinjectionpanel.pushStory")}
                     </span>
                   </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => handleArmPushStory("random")}
-                    className="flex w-full flex-col items-start gap-0.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-foreground/10"
-                  >
-                    <span className="text-sm font-medium text-foreground">
-                      {localizeUi("ui.chat.chatinput.randomly")}
-                    </span>
-                    <span className="text-xs text-foreground/60">
-                      {localizeUi("ui.chat.chatinput.addAPlausibleSurpriseToTheScene")}
-                    </span>
-                  </button>
+                  {pushStoryMenuOpen && (
+                    <div
+                      role="menu"
+                      data-chat-input-popup="story"
+                      className="mari-chat-style-surface mari-chat-input-popup absolute bottom-full left-1/2 z-50 mb-2 w-64 -translate-x-1/2 rounded-xl border border-[var(--marinara-chat-chrome-panel-border)] bg-[var(--card)] p-1 shadow-2xl"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => handleArmPushStory("natural")}
+                        className="flex w-full flex-col items-start gap-0.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-foreground/10"
+                      >
+                        <span className="text-sm font-medium text-foreground">
+                          {localizeUi("ui.chat.chatinput.naturally")}
+                        </span>
+                        <span className="text-xs text-foreground/60">
+                          {localizeUi("ui.chat.chatinput.pushTheExistingPlotForward")}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => handleArmPushStory("random")}
+                        className="flex w-full flex-col items-start gap-0.5 rounded-lg px-3 py-2 text-left transition-colors hover:bg-foreground/10"
+                      >
+                        <span className="text-sm font-medium text-foreground">
+                          {localizeUi("ui.chat.chatinput.randomly")}
+                        </span>
+                        <span className="text-xs text-foreground/60">
+                          {localizeUi("ui.chat.chatinput.addAPlausibleSurpriseToTheScene")}
+                        </span>
+                      </button>
+                    </div>
+                  )}
                 </div>
+              )}
+              {combatActionActive && (
+                <button
+                  type="button"
+                  onClick={() => onStartEncounter?.()}
+                  disabled={isInputBusy}
+                  className={cn(
+                    ROLEPLAY_AGENT_ACTION_BUTTON_CLASS,
+                    "text-foreground/50 hover:bg-foreground/10 hover:text-foreground/80 disabled:hover:bg-transparent disabled:hover:text-foreground/50",
+                  )}
+                  title={localizeUi("ui.chat.chatinput.startCombatEncounter")}
+                >
+                  <Swords size="0.875rem" />
+                  <span>{localizeUi("ui.chat.chatinput.encounter")}</span>
+                </button>
               )}
             </div>
           )}
-          {combatActionActive && (
+
+          {/* Attachment chips */}
+          <ComposerAttachmentChips
+            attachments={attachments}
+            isReadingAttachments={isReadingAttachments}
+            onRemove={removeAttachment}
+          />
+
+          {chipRowHint && (
+            <p className="mb-1 flex items-center gap-1.5 px-0.5 text-xs text-[var(--muted-foreground)]">
+              <Sparkles size="0.75rem" className="shrink-0 text-[var(--primary)]" />
+              <span>{chipRowHint}</span>
+            </p>
+          )}
+          <MariSuggestionChips chips={chipRowChips} onSelect={handleMariChipSelect} disabled={isInputBusy} />
+
+          {replyDraft && (
+            <MessageReplyPreview
+              reply={replyDraft}
+              onCancel={() => activeChatId && setReplyDraft(activeChatId, null)}
+            />
+          )}
+
+          {/* Main input container */}
+          <div
+            ref={inputBarRef}
+            data-chat-resource-drop-exclude
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+            onPointerDown={(event) => {
+              if (hasActiveTextSelection()) return;
+              const target = event.target as HTMLElement;
+              if (target.closest("button, input, textarea, select, a, [role='button']")) return;
+              event.preventDefault();
+              const textarea = textareaRef.current;
+              if (!textarea || textarea.disabled) return;
+              textarea.focus({ preventScroll: true });
+              const caret = textarea.value.length;
+              textarea.setSelectionRange(caret, caret);
+            }}
+            className={getChatInputShellClass({
+              dragging: isDragging,
+              hasContent: hasInput || attachments.length > 0,
+              layout: "roleplay",
+              className: isProfessorMariChat ? "mari-professor-composer" : undefined,
+            })}
+          >
+            {/* Attachment button */}
+            <ComposerMenu
+              fileInputRef={fileInputRef}
+              mode={mode}
+              hasAttachments={attachments.length > 0}
+              onFileChange={handleFileUpload}
+              disabled={!activeChatId || isInputBusy}
+              className="disabled:cursor-not-allowed disabled:text-foreground/25 disabled:opacity-50"
+              sections={composerMenuSections}
+              onGeneratePicture={canGeneratePicture ? () => openPictureForm() : undefined}
+            />
+
+            {/* Quick Switchers — desktop: inline, mobile: chevron */}
+            <QuickConnectionSwitcher
+              className="hidden sm:flex"
+              contextBudget={showContextUsage ? contextBudget : null}
+            />
+            <QuickPersonaSwitcher className="hidden sm:flex" />
+            <div className="sm:hidden">
+              <QuickSwitcherMobile contextBudget={showContextUsage ? contextBudget : null} />
+            </div>
+
+            {/* Text input */}
+            <textarea
+              ref={textareaRef}
+              data-chat-composer="true"
+              data-chat-id={activeChatId}
+              onInput={handleInput}
+              onKeyDown={handleKeyDown}
+              onKeyUp={handleKeyUp}
+              onPaste={handlePaste}
+              onFocus={() => {
+                ensureInputVisible();
+              }}
+              onBlur={releaseHeldDeleteWork}
+              placeholder={inputPlaceholder}
+              disabled={!activeChatId}
+              readOnly={impersonateDraftWriting}
+              aria-busy={impersonateDraftWriting || undefined}
+              rows={1}
+              spellCheck
+              autoCorrect="on"
+              className="mari-chat-input-textarea max-h-[12.5rem] min-w-0 flex-1 resize-none bg-transparent py-0 text-sm leading-normal text-foreground/90 placeholder:text-foreground/30 outline-none disabled:cursor-not-allowed disabled:opacity-40"
+            />
+
+            {showQuickRepliesMenu && quickReplyActions.length > 0 && (
+              <QuickReplyMenu
+                actions={quickReplyActions}
+                disabled={!activeChatId || isInputBusy || isReadingAttachments}
+              />
+            )}
+
+            {/* Emoji picker */}
+            <div className="relative hidden shrink-0 sm:block">
+              <button
+                ref={emojiButtonRef}
+                onClick={() => setEmojiOpen((v) => !v)}
+                className={cn(
+                  "flex h-8 w-8 items-center justify-center rounded-full transition-colors active:scale-90",
+                  emojiOpen
+                    ? "bg-foreground/10 text-foreground/75 ring-1 ring-foreground/20"
+                    : "text-foreground/40 hover:bg-foreground/10 hover:text-foreground/70",
+                )}
+                title={t("chat.input.emoji")}
+                aria-label={t("chat.input.emoji")}
+              >
+                <Smile size="1.125rem" />
+              </button>
+              <EmojiPicker
+                popupClassName="mari-chat-style-surface mari-chat-input-popup"
+                open={emojiOpen}
+                onClose={() => setEmojiOpen(false)}
+                onSelect={handleEmojiSelect}
+                anchorRef={emojiButtonRef}
+                containerRef={inputBarRef}
+              />
+            </div>
+
+            {/* Character picker — shown in group chats for manual response triggering */}
+            {showCharPicker && (
+              <TriggerResponseButton
+                ref={charPickerBtnRef}
+                open={charPickerOpen}
+                guided={guideGenerations && hasInput}
+                onToggle={() => setCharPickerOpen((v) => !v)}
+              />
+            )}
+
+            {showDraftTranslateButton && (
+              <button
+                type="button"
+                onClick={() => void handleTranslateDraft()}
+                disabled={!activeChatId || !hasInput || isInputBusy || isTranslatingDraft}
+                className={cn(
+                  "flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition-all duration-200",
+                  hasInput && !isInputBusy && !isTranslatingDraft
+                    ? "text-foreground/40 hover:bg-foreground/10 hover:text-foreground/70 active:scale-90"
+                    : "text-foreground/25",
+                )}
+                title={t("chat.input.translateDraft")}
+              >
+                {isTranslatingDraft ? <Spinner size="md" /> : <Languages size="1rem" />}
+              </button>
+            )}
+
+            {speechToTextEnabled && (
+              <SpeechToTextButton
+                disabled={!activeChatId || isInputBusy}
+                onTranscript={handleSpeechTranscript}
+                className="rounded-full"
+                iconSize={16}
+              />
+            )}
+
+            {pushToTalkEnabled && (
+              <PushToTalkButton
+                disabled={!activeChatId || isInputBusy}
+                onTranscribed={handleVoiceMessage}
+                className="rounded-full"
+                iconSize={16}
+              />
+            )}
+
+            {pushToTalkEnabled && (
+              <button
+                type="button"
+                onClick={handleStartCall}
+                disabled={!activeChatId || isInputBusy}
+                className={cn(
+                  "flex h-9 w-9 shrink-0 items-center justify-center rounded-xl transition-all duration-200 active:scale-90 sm:h-8 sm:w-8",
+                  "text-foreground/40 hover:bg-foreground/10 hover:text-foreground/70",
+                  (!activeChatId || isInputBusy) && "cursor-not-allowed opacity-50",
+                )}
+                title={localizeUi("ui.chat.chatinput.startVoiceCall")}
+              >
+                <Phone size={16} />
+              </button>
+            )}
+
+            {/* Send / Stop button */}
+
             <button
               type="button"
-              onClick={() => onStartEncounter?.()}
-              disabled={isInputBusy}
+              onClick={
+                impersonateDraftWriting && !isStreaming
+                  ? () => {
+                      if (activeChatId) stopImpersonateDraft(activeChatId);
+                    }
+                  : isStreaming
+                    ? () => useChatStore.getState().stopGeneration(activeChatId ?? undefined)
+                    : handleSend
+              }
+              disabled={
+                (!showStopButton && (isInputBusy || isReadingAttachments)) ||
+                (!hasInput &&
+                  !attachments.length &&
+                  !canSubmitSpatialMove &&
+                  !showStopButton &&
+                  !canRetry &&
+                  !canContinue) ||
+                !activeChatId
+              }
+              aria-label={
+                showStopButton
+                  ? t("chat.input.stopGenerating")
+                  : isInputBusy
+                    ? t("chat.input.waitForAgents")
+                    : t("chat.input.send")
+              }
+              title={
+                showStopButton
+                  ? t("chat.input.stopGenerating")
+                  : isInputBusy
+                    ? t("chat.input.waitForAgents")
+                    : t("chat.input.send")
+              }
               className={cn(
-                ROLEPLAY_AGENT_ACTION_BUTTON_CLASS,
-                "text-foreground/50 hover:bg-foreground/10 hover:text-foreground/80 disabled:hover:bg-transparent disabled:hover:text-foreground/50",
+                "mari-chat-send-btn flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition-all duration-200",
+                isInputBusy || showStopButton
+                  ? "text-foreground/75 hover:bg-foreground/10 hover:text-foreground/90"
+                  : (hasInput || attachments.length || canSubmitSpatialMove || canRetry || canContinue) &&
+                      activeChatId &&
+                      !isInputBusy &&
+                      !isReadingAttachments
+                    ? "text-foreground/75 hover:bg-foreground/10 hover:text-foreground/90 active:scale-90"
+                    : "text-foreground/20",
               )}
-              title={localizeUi("ui.chat.chatinput.startCombatEncounter")}
             >
-              <Swords size="0.875rem" />
-              <span>{localizeUi("ui.chat.chatinput.encounter")}</span>
+              {showStopButton ? (
+                <StopCircle size="1rem" />
+              ) : isInputBusy ? (
+                <Spinner size="md" />
+              ) : (
+                <Send size="0.9375rem" className={cn(hasInput && "translate-x-[1px]")} />
+              )}
             </button>
-          )}
-        </div>
-      )}
-
-      {/* Attachment chips */}
-      <ComposerAttachmentChips
-        attachments={attachments}
-        isReadingAttachments={isReadingAttachments}
-        onRemove={removeAttachment}
-      />
-
-      {chipRowHint && (
-        <p className="mb-1 flex items-center gap-1.5 px-0.5 text-xs text-[var(--muted-foreground)]">
-          <Sparkles size="0.75rem" className="shrink-0 text-[var(--primary)]" />
-          <span>{chipRowHint}</span>
-        </p>
-      )}
-      <MariSuggestionChips chips={chipRowChips} onSelect={handleMariChipSelect} disabled={isInputBusy} />
-
-      {replyDraft && (
-        <MessageReplyPreview reply={replyDraft} onCancel={() => activeChatId && setReplyDraft(activeChatId, null)} />
-      )}
-
-      {/* Main input container */}
-      <div
-        ref={inputBarRef}
-        data-chat-resource-drop-exclude
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
-        onPointerDown={(event) => {
-          if (hasActiveTextSelection()) return;
-          const target = event.target as HTMLElement;
-          if (target.closest("button, input, textarea, select, a, [role='button']")) return;
-          event.preventDefault();
-          const textarea = textareaRef.current;
-          if (!textarea || textarea.disabled) return;
-          textarea.focus({ preventScroll: true });
-          const caret = textarea.value.length;
-          textarea.setSelectionRange(caret, caret);
-        }}
-        className={getChatInputShellClass({
-          dragging: isDragging,
-          hasContent: hasInput || attachments.length > 0,
-          layout: "roleplay",
-          className: isProfessorMariChat ? "mari-professor-composer" : undefined,
-        })}
-      >
-        {/* Attachment button */}
-        <ComposerMenu
-          fileInputRef={fileInputRef}
-          mode={mode}
-          hasAttachments={attachments.length > 0}
-          onFileChange={handleFileUpload}
-          disabled={!activeChatId || isInputBusy}
-          className="disabled:cursor-not-allowed disabled:text-foreground/25 disabled:opacity-50"
-          sections={composerMenuSections}
-          onGeneratePicture={canGeneratePicture ? () => openPictureForm() : undefined}
-        />
-
-        {/* Quick Switchers — desktop: inline, mobile: chevron */}
-        <QuickConnectionSwitcher className="hidden sm:flex" contextBudget={showContextUsage ? contextBudget : null} />
-        <QuickPersonaSwitcher className="hidden sm:flex" />
-        <div className="sm:hidden">
-          <QuickSwitcherMobile contextBudget={showContextUsage ? contextBudget : null} />
-        </div>
-
-        {/* Text input */}
-        <textarea
-          ref={textareaRef}
-          data-chat-composer="true"
-          data-chat-id={activeChatId}
-          onInput={handleInput}
-          onKeyDown={handleKeyDown}
-          onKeyUp={handleKeyUp}
-          onPaste={handlePaste}
-          onFocus={() => {
-            ensureInputVisible();
-          }}
-          onBlur={releaseHeldDeleteWork}
-          placeholder={inputPlaceholder}
-          disabled={!activeChatId}
-          readOnly={impersonateDraftWriting}
-          aria-busy={impersonateDraftWriting || undefined}
-          rows={1}
-          spellCheck
-          autoCorrect="on"
-          className="mari-chat-input-textarea max-h-[12.5rem] min-w-0 flex-1 resize-none bg-transparent py-0 text-sm leading-normal text-foreground/90 placeholder:text-foreground/30 outline-none disabled:cursor-not-allowed disabled:opacity-40"
-        />
-
-        {showQuickRepliesMenu && quickReplyActions.length > 0 && (
-          <QuickReplyMenu actions={quickReplyActions} disabled={!activeChatId || isInputBusy || isReadingAttachments} />
-        )}
-
-        {/* Emoji picker */}
-        <div className="relative hidden shrink-0 sm:block">
-          <button
-            ref={emojiButtonRef}
-            onClick={() => setEmojiOpen((v) => !v)}
-            className={cn(
-              "flex h-8 w-8 items-center justify-center rounded-full transition-colors active:scale-90",
-              emojiOpen
-                ? "bg-foreground/10 text-foreground/75 ring-1 ring-foreground/20"
-                : "text-foreground/40 hover:bg-foreground/10 hover:text-foreground/70",
-            )}
-            title={t("chat.input.emoji")}
-            aria-label={t("chat.input.emoji")}
-          >
-            <Smile size="1.125rem" />
-          </button>
-          <EmojiPicker
-            popupClassName="mari-chat-style-surface mari-chat-input-popup"
-            open={emojiOpen}
-            onClose={() => setEmojiOpen(false)}
-            onSelect={handleEmojiSelect}
-            anchorRef={emojiButtonRef}
-            containerRef={inputBarRef}
+          </div>
+          {/* Outside the input bar: its pointer and drop handlers would catch the form's events through the portal. */}
+          <ComposerCommandForm
+            command={commandForm?.command ?? null}
+            mode={mode}
+            chatId={activeChatId}
+            characters={activeChatCharacters}
+            persona={personaName ? { name: personaName } : null}
+            requiresGuideTarget={requiresManualGuideTarget}
+            impersonatePrompt={
+              typeof chatMetadata.impersonatePrompt === "string" ? chatMetadata.impersonatePrompt : undefined
+            }
+            busy={isInputBusy}
+            readingFiles={
+              isReadingAttachments &&
+              commandForm !== null &&
+              matchSlashCommand(`/${commandForm.command}`, { mode: mode, availableCapabilityIds })?.command
+                .takesComposerFiles === true
+            }
+            onRun={runCommandFormLine}
+            onClose={closeCommandForm}
+            restoreFocusRef={textareaRef}
           />
-        </div>
-
-        {/* Character picker — shown in group chats for manual response triggering */}
-        {showCharPicker && (
-          <TriggerResponseButton
-            ref={charPickerBtnRef}
-            open={charPickerOpen}
-            guided={guideGenerations && hasInput}
-            onToggle={() => setCharPickerOpen((v) => !v)}
+          <ComposerPictureForm
+            open={pictureForm !== null}
+            description={pictureForm?.description}
+            mode={mode}
+            chatId={activeChatId}
+            characters={activeChatCharacters}
+            persona={personaName ? { name: personaName } : null}
+            onAttach={attachPicture}
+            onClose={closePictureForm}
+            restoreFocusRef={textareaRef}
           />
-        )}
 
-        {showDraftTranslateButton && (
-          <button
-            type="button"
-            onClick={() => void handleTranslateDraft()}
-            disabled={!activeChatId || !hasInput || isInputBusy || isTranslatingDraft}
-            className={cn(
-              "flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition-all duration-200",
-              hasInput && !isInputBusy && !isTranslatingDraft
-                ? "text-foreground/40 hover:bg-foreground/10 hover:text-foreground/70 active:scale-90"
-                : "text-foreground/25",
-            )}
-            title={t("chat.input.translateDraft")}
-          >
-            {isTranslatingDraft ? <Spinner size="md" /> : <Languages size="1rem" />}
-          </button>
-        )}
-
-        {speechToTextEnabled && (
-          <SpeechToTextButton
-            disabled={!activeChatId || isInputBusy}
-            onTranscript={handleSpeechTranscript}
-            className="rounded-full"
-            iconSize={16}
-          />
-        )}
-
-        {/* Send / Stop button */}
-
-        <button
-          type="button"
-          onClick={
-            impersonateDraftWriting && !isStreaming
-              ? () => {
-                  if (activeChatId) stopImpersonateDraft(activeChatId);
-                }
-              : isStreaming
-                ? () => useChatStore.getState().stopGeneration(activeChatId ?? undefined)
-                : handleSend
-          }
-          disabled={
-            (!showStopButton && (isInputBusy || isReadingAttachments)) ||
-            (!hasInput &&
-              !attachments.length &&
-              !canSubmitSpatialMove &&
-              !showStopButton &&
-              !canRetry &&
-              !canContinue) ||
-            !activeChatId
-          }
-          aria-label={
-            showStopButton
-              ? t("chat.input.stopGenerating")
-              : isInputBusy
-                ? t("chat.input.waitForAgents")
-                : t("chat.input.send")
-          }
-          title={
-            showStopButton
-              ? t("chat.input.stopGenerating")
-              : isInputBusy
-                ? t("chat.input.waitForAgents")
-                : t("chat.input.send")
-          }
-          className={cn(
-            "mari-chat-send-btn flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition-all duration-200",
-            isInputBusy || showStopButton
-              ? "text-foreground/75 hover:bg-foreground/10 hover:text-foreground/90"
-              : (hasInput || attachments.length || canSubmitSpatialMove || canRetry || canContinue) &&
-                  activeChatId &&
-                  !isInputBusy &&
-                  !isReadingAttachments
-                ? "text-foreground/75 hover:bg-foreground/10 hover:text-foreground/90 active:scale-90"
-                : "text-foreground/20",
+          {/* Character picker dropdown (portal) */}
+          {showCharPicker && (
+            <TriggerResponseMenu
+              chatId={activeChatId}
+              open={charPickerOpen}
+              onClose={() => setCharPickerOpen(false)}
+              anchorRef={charPickerBtnRef}
+              characters={activeChatCharacters!}
+              showSmart={mode === "roleplay" && (groupResponseOrder === "smart" || groupResponseOrder === "manual")}
+              onTrigger={(characterId) => void handleCharacterResponse(characterId)}
+            />
           )}
-        >
-          {showStopButton ? (
-            <StopCircle size="1rem" />
-          ) : isInputBusy ? (
-            <Spinner size="md" />
-          ) : (
-            <Send size="0.9375rem" className={cn(hasInput && "translate-x-[1px]")} />
-          )}
-        </button>
-      </div>
-      {/* Outside the input bar: its pointer and drop handlers would catch the form's events through the portal. */}
-      <ComposerCommandForm
-        command={commandForm?.command ?? null}
-        mode={mode}
-        chatId={activeChatId}
-        characters={activeChatCharacters}
-        persona={personaName ? { name: personaName } : null}
-        requiresGuideTarget={requiresManualGuideTarget}
-        impersonatePrompt={
-          typeof chatMetadata.impersonatePrompt === "string" ? chatMetadata.impersonatePrompt : undefined
-        }
-        busy={isInputBusy}
-        readingFiles={
-          isReadingAttachments &&
-          commandForm !== null &&
-          matchSlashCommand(`/${commandForm.command}`, { mode: mode, availableCapabilityIds })?.command
-            .takesComposerFiles === true
-        }
-        onRun={runCommandFormLine}
-        onClose={closeCommandForm}
-        restoreFocusRef={textareaRef}
-      />
-      <ComposerPictureForm
-        open={pictureForm !== null}
-        description={pictureForm?.description}
-        mode={mode}
-        chatId={activeChatId}
-        characters={activeChatCharacters}
-        persona={personaName ? { name: personaName } : null}
-        onAttach={attachPicture}
-        onClose={closePictureForm}
-        restoreFocusRef={textareaRef}
-      />
-
-      {/* Character picker dropdown (portal) */}
-      {showCharPicker && (
-        <TriggerResponseMenu
-          chatId={activeChatId}
-          open={charPickerOpen}
-          onClose={() => setCharPickerOpen(false)}
-          anchorRef={charPickerBtnRef}
-          characters={activeChatCharacters!}
-          showSmart={mode === "roleplay" && (groupResponseOrder === "smart" || groupResponseOrder === "manual")}
-          onTrigger={(characterId) => void handleCharacterResponse(characterId)}
-        />
+        </>
       )}
     </div>
   );

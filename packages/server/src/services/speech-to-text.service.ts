@@ -39,8 +39,20 @@ function parseStoredConfig(raw: string | null): SpeechToTextConfig {
   return speechToTextConfigSchema.parse({});
 }
 
+/** Where push-to-talk kept the same settings (same fields, key encrypted the same way) before this service. */
+const LEGACY_SPEECH_TO_TEXT_SETTINGS_KEY = "stt";
+
 async function readStoredConfig(db: DB): Promise<SpeechToTextConfig> {
-  return parseStoredConfig(await createAppSettingsStorage(db).get(SPEECH_TO_TEXT_SETTINGS_KEY));
+  const storage = createAppSettingsStorage(db);
+  const raw = await storage.get(SPEECH_TO_TEXT_SETTINGS_KEY);
+  if (raw !== null) return parseStoredConfig(raw);
+  // Move a server set up under the legacy key over once, so it keeps working and clearing
+  // Connections data, which removes only the current key, also removes its saved key.
+  const legacy = await storage.get(LEGACY_SPEECH_TO_TEXT_SETTINGS_KEY);
+  if (legacy === null) return parseStoredConfig(null);
+  await storage.set(SPEECH_TO_TEXT_SETTINGS_KEY, legacy);
+  await storage.remove(LEGACY_SPEECH_TO_TEXT_SETTINGS_KEY);
+  return parseStoredConfig(legacy);
 }
 
 /** The saved settings for the browser: the key is replaced by the mask. */

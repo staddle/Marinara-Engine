@@ -98,6 +98,7 @@ import {
   type SpritePlacement,
   type ConversationScheduleLink,
   type SpriteSide,
+  type TTSConfig,
   type WeekSchedule,
 } from "@marinara-engine/shared";
 import { resolveLiveConversationStatus } from "../../lib/conversation-presence-status";
@@ -122,10 +123,12 @@ import {
   type WardrobeSpriteLink,
   type ReplyCheckupLink,
 } from "@marinara-engine/shared";
-import { ttsService } from "../../lib/tts-service";
+import { ttsService, type TTSStreamingSequenceHandle } from "../../lib/tts-service";
 import { audioManager } from "../../lib/game-audio";
 import { useTTSConfig } from "../../hooks/use-tts";
 import {
+  buildTTSVoiceRequests,
+  extractReadyTTSSpeech,
   findTTSCharacterIdBySpeakerName,
   isTTSSpeakerAmbiguous,
   getTTSPersonaVoice,
@@ -339,6 +342,19 @@ function getPersonaSnapshotName(extra: Record<string, unknown>): string | null {
 function resolveExpressionAvatarSpriteUrl(sprites: SpriteInfo[] | undefined, expression: string): string | null {
   const expressionSprites = (sprites ?? []).filter((sprite) => !sprite.expression.toLowerCase().startsWith("full_"));
   return resolveSpriteExpression(expressionSprites, expression)?.url ?? null;
+}
+
+/** Whether a character's reply is read aloud on its own: the mode's autoplay switch, or always during a call. */
+function shouldAutoplayTTSForMode(
+  cfg: TTSConfig | null | undefined,
+  mode: string | undefined,
+  callActive = false,
+): boolean {
+  if (!cfg?.enabled) return false;
+  // The per-mode autoplay toggles govern typed chatting. During a voice call,
+  // silent replies are never what the user wants, so a call always speaks.
+  if (callActive) return true;
+  return mode === "roleplay" ? cfg.autoplayRP : mode === "game" ? false : cfg.autoplayConvo;
 }
 
 function suppressBuiltInProfessorMariForMode(mode: string | undefined): boolean {
@@ -3729,8 +3745,17 @@ const LocalChatArea = memo(function LocalChatArea({
   messagesRef.current = messages;
   const chatModeRef = useRef(chatMode);
   chatModeRef.current = chatMode;
+  const callActiveForChat = useChatStore((s) => s.activeCallChatId !== null && s.activeCallChatId === s.activeChatId);
+  const callActiveRef = useRef(callActiveForChat);
+  callActiveRef.current = callActiveForChat;
   const prevIsStreamingRef = useRef(false);
   const ttsGenerationRef = useRef<TTSGenerationSnapshot | null>(null);
+  // How much of the streaming message's live text has already been sent to
+  // TTS, plus the in-progress playback sequence it's being spoken into (if
+  // any) — lets autoplay start on the first finished sentence instead of
+  // waiting for the whole message to generate.
+  const incrementalTTSCursorRef = useRef(0);
+  const incrementalTTSHandleRef = useRef<TTSStreamingSequenceHandle | null>(null);
   const startedTTSAutoplayRevisionsRef = useRef(new Set<string>());
   const ttsAutoplayTailRef = useRef<Promise<void>>(Promise.resolve());
   const ttsAutoplayEpochRef = useRef(0);
@@ -3769,8 +3794,13 @@ const LocalChatArea = memo(function LocalChatArea({
 
       const userMessage = lastMsg.role === "user";
       const mode = chatModeRef.current;
-      const shouldAutoplay =
-        mode === "roleplay" ? cfg.autoplayRP : mode === "game" ? userMessage && cfg.autoplayGame : cfg.autoplayConvo;
+      const shouldAutoplay = userMessage
+        ? mode === "roleplay"
+          ? cfg.autoplayRP
+          : mode === "game"
+            ? cfg.autoplayGame
+            : cfg.autoplayConvo
+        : shouldAutoplayTTSForMode(cfg, mode, callActiveRef.current);
       if (!shouldAutoplay) return;
       if (userMessage && !getTTSPersonaVoice(cfg, resolveTTSMessagePersona(lastMsg, personaInfo))) return;
 
@@ -3796,6 +3826,46 @@ const LocalChatArea = memo(function LocalChatArea({
         );
       announceVoice(true);
       try {
+        // If incremental speech already started for this reply, speak only what it
+        // hasn't sent yet: its conservatively-held-back trailing fragment (always at
+        // least the final sentence, which never gets "more text after it" to confirm
+        // it's done until the stream ends). The stream covered every part of a reply
+        // split at scene breaks, so the cursor runs over all of them in order.
+        const incrementalHandle = userMessage ? null : incrementalTTSHandleRef.current;
+        if (incrementalHandle) {
+          incrementalTTSHandleRef.current = null;
+          const spokenUpTo = incrementalTTSCursorRef.current;
+          incrementalTTSCursorRef.current = 0;
+          const replyText = [...earlierMessages, lastMsg].map((message) => message.content).join("\n\n");
+          const remainingText = replyText.slice(spokenUpTo);
+          const persona = resolveTTSMessagePersona(lastMsg, personaInfo);
+          const fallbackSpeaker =
+            lastMsg.role === "narrator"
+              ? "Narrator"
+              : lastMsg.characterId
+                ? characterMap.get(lastMsg.characterId)?.name
+                : undefined;
+          const requests = remainingText.trim()
+            ? buildTTSVoiceRequests(remainingText, cfg, fallbackSpeaker, lastMsg.characterId, (speaker) =>
+                findTTSCharacterIdBySpeakerName(speaker, characterMap, persona),
+              )
+            : [];
+          const currentGeneration = ttsGenerationRef.current;
+          const currentMessage = findLatestTTSAutoplayMessage(messagesRef.current ?? []);
+          if (
+            signal?.aborted ||
+            useChatStore.getState().activeChatId !== targetChatId ||
+            (currentGeneration !== null && currentGeneration !== generationAtStart) ||
+            (currentMessage?.id === lastMsg.id && getTTSAutoplayRevision(currentMessage) !== targetRevision)
+          ) {
+            incrementalHandle.abort();
+            return;
+          }
+          if (requests.length > 0) incrementalHandle.push(withTTSVoiceRequestCacheKeys(requests, cfg, lastMsg.id));
+          incrementalHandle.finish();
+          return;
+        }
+
         const visualNovel =
           mode === "roleplay" &&
           (chatMeta.roleplayDisplayStyle ?? useUIStore.getState().roleplayDisplayStyle) === "visual-novel";
@@ -3998,6 +4068,9 @@ const LocalChatArea = memo(function LocalChatArea({
             failed: false,
           }
         : null;
+      incrementalTTSHandleRef.current?.abort();
+      incrementalTTSHandleRef.current = null;
+      incrementalTTSCursorRef.current = 0;
       return;
     }
     if (!wasStreaming || isStreaming) return; // only fire on true → false transition
@@ -4019,6 +4092,67 @@ const LocalChatArea = memo(function LocalChatArea({
       return;
     void speakTTSAutoplayMessage(lastMsg, activeChatId, generation, findSplitReplyEarlierParts(msgs, lastMsg));
   }, [activeChatId, isStreaming, speakTTSAutoplayMessage]);
+
+  // Incremental TTS — speak each sentence as it finishes streaming in, instead of
+  // waiting for the whole message. Runs alongside the effects above, which pick up
+  // whatever trailing fragment this one held back. A store subscription rather than
+  // state, so the per-token updates do not re-render the chat.
+  useEffect(() => {
+    if (!isStreaming || !activeChatId) return;
+    const speakReady = (liveText: string) => {
+      const generation = ttsGenerationRef.current;
+      if (!generation || generation.chatId !== activeChatId) return;
+      const cfg = ttsConfigRef.current;
+      const mode = chatModeRef.current;
+      if (!cfg || !shouldAutoplayTTSForMode(cfg, mode, callActiveRef.current)) return;
+      // Multi-speaker/dialogue extraction needs the full message; leave those
+      // entirely to the finalize path above.
+      if (cfg.dialogueOnly) return;
+      if (mode === "roleplay" && cfg.roleplaySpeakerExtractorEnabled) return;
+      // Visual-novel playback marks each paragraph as it is read, which needs the finished message.
+      if (
+        mode === "roleplay" &&
+        (chatMeta.roleplayDisplayStyle ?? useUIStore.getState().roleplayDisplayStyle) === "visual-novel"
+      )
+        return;
+
+      const ready = extractReadyTTSSpeech(liveText, incrementalTTSCursorRef.current);
+      if (!ready) return;
+
+      const streamingMsg = findLatestTTSAutoplayMessage(messagesRef.current ?? []);
+      // The reply being streamed is not saved yet, so its speaker comes from the stream itself.
+      const characterId = useChatStore.getState().streamingCharacterId ?? streamingMsg?.characterId ?? null;
+      const persona = streamingMsg ? resolveTTSMessagePersona(streamingMsg, personaInfo) : null;
+      const fallbackSpeaker = characterId ? characterMap.get(characterId)?.name : undefined;
+      const ttsRequests = buildTTSVoiceRequests(ready.readyText, cfg, fallbackSpeaker, characterId, (speaker) =>
+        findTTSCharacterIdBySpeakerName(speaker, characterMap, persona),
+      );
+      incrementalTTSCursorRef.current = ready.nextCursor;
+      if (ttsRequests.length === 0) return;
+
+      if (!incrementalTTSHandleRef.current) {
+        incrementalTTSHandleRef.current = ttsService.startStreamingSequence(streamingMsg?.id, {
+          chatId: activeChatId,
+          volume: ttsLineVolume / 100,
+        });
+      }
+      incrementalTTSHandleRef.current.push(ttsRequests);
+    };
+    // Conversation mode withholds the raw stream from `streamBuffer` (it reveals
+    // replies in staged bubble parts instead), so ttsStreamBuffer carries the same
+    // true token arrival there instead. The two are mutually exclusive per mode —
+    // whichever the current generation is actually populating wins.
+    const readLiveText = (state: ReturnType<typeof useChatStore.getState>) =>
+      state.streamBuffer || state.ttsStreamBuffer;
+    let previous = readLiveText(useChatStore.getState());
+    speakReady(previous);
+    return useChatStore.subscribe((state) => {
+      const next = readLiveText(state);
+      if (next === previous) return;
+      previous = next;
+      speakReady(next);
+    });
+  }, [activeChatId, characterMap, chatMeta.roleplayDisplayStyle, isStreaming, personaInfo, ttsLineVolume]);
 
   const newestMsgId = msgData?.pages[0]?.[msgData.pages[0].length - 1]?.id;
   const newestMsgSwipeIndex = msgData?.pages[0]?.[msgData.pages[0].length - 1]?.activeSwipeIndex;

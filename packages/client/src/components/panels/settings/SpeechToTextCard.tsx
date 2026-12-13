@@ -1,15 +1,15 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, Check, Globe, Key, PlugZap } from "lucide-react";
 import { toast } from "sonner";
 import { useTranslation } from "react-i18next";
 import { SPEECH_TO_TEXT_DEFAULT_MODEL, type SpeechToTextConfig } from "@marinara-engine/shared";
-import { useInstalledCapabilityPackages } from "../../../hooks/use-capability-packages";
 import {
   useSpeechToTextConfig,
   useTestSpeechToText,
   useUpdateSpeechToTextConfig,
 } from "../../../hooks/use-speech-to-text";
 import { cn } from "../../../lib/utils";
+import { useUIStore } from "../../../stores/ui.store";
 import { translate } from "../../../localization/i18n";
 import { SETTINGS_CHROME_FIELD_CLASS, ToggleSetting } from "./SettingControls";
 import { Spinner } from "../../ui/Spinner";
@@ -29,21 +29,15 @@ function Field({ label, help, children }: { label: string; help?: string; childr
   );
 }
 
-/** Lets Calls send recorded speech to the user's own speech-to-text server instead of Local Whisper. */
+/** Sends recorded speech (push-to-talk, voice calls, the Calls package) to the user's own speech-to-text server. */
 /** `inDictation`: the Dictation switch is the only switch, so a filled address turns the server on, and no help lines. */
 export function SpeechToTextCard({ inDictation }: { defaultExpanded?: boolean; inDictation?: boolean } = {}) {
   const { t } = useTranslation();
-  const { data: installedPackages } = useInstalledCapabilityPackages();
-  // Only Calls records speech, so the card stays out of the way until it is installed.
-  const callsInstalled = useMemo(
-    () =>
-      (installedPackages ?? []).some(
-        (item) => item.status !== "error" && item.manifest.kind.includes("conversation-calls"),
-      ),
-    [installedPackages],
-  );
-  const { data: savedConfig } = useSpeechToTextConfig(callsInstalled);
+  // Always shown: push-to-talk and voice calls in chats need it, not only the Calls package.
+  const { data: savedConfig } = useSpeechToTextConfig();
   const updateConfig = useUpdateSpeechToTextConfig();
+  const callModeSilenceMs = useUIStore((s) => s.callModeSilenceMs);
+  const setCallModeSilenceMs = useUIStore((s) => s.setCallModeSilenceMs);
   const testServer = useTestSpeechToText();
   const [draft, setDraft] = useState<SpeechToTextConfig | null>(null);
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
@@ -82,7 +76,7 @@ export function SpeechToTextCard({ inDictation }: { defaultExpanded?: boolean; i
     [putConfig],
   );
 
-  if (!callsInstalled || !draft) return null;
+  if (!draft) return null;
 
   const saveNow = async (config: SpeechToTextConfig) => {
     if (saveTimerRef.current) {
@@ -212,6 +206,30 @@ export function SpeechToTextCard({ inDictation }: { defaultExpanded?: boolean; i
           autoComplete="off"
           spellCheck={false}
         />
+      </Field>
+
+      <Field
+        label={t("connections.speechToText.pauseTolerance")}
+        help={inDictation ? undefined : t("connections.speechToText.pauseToleranceHelp")}
+      >
+        <span className="flex items-center gap-2">
+          <input
+            type="range"
+            min={700}
+            max={4000}
+            step={100}
+            value={callModeSilenceMs}
+            onChange={(event) => setCallModeSilenceMs(Number(event.target.value))}
+            className="min-w-0 flex-1 accent-[var(--primary)]"
+          />
+          <span className="w-10 shrink-0 text-right text-xs tabular-nums text-[var(--muted-foreground)]">
+            {t("connections.speechToText.pauseToleranceValue", { seconds: (callModeSilenceMs / 1000).toFixed(1) })}
+          </span>
+        </span>
+        <span className="flex justify-between text-[0.625rem] text-[var(--muted-foreground)]">
+          <span>{t("connections.speechToText.pauseToleranceShorter")}</span>
+          <span>{t("connections.speechToText.pauseToleranceLonger")}</span>
+        </span>
       </Field>
 
       <div className="flex items-center gap-2 pt-1">

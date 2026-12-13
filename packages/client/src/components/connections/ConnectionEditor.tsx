@@ -3534,7 +3534,13 @@ export function ConnectionEditor({
                           ? localizeUi("ui.connections.connectioneditor.openaiOrAnyCompatibleAudioSpeechEndpoint")
                           : src.id === "pockettts"
                             ? localizeUi("ui.connections.connectioneditor.localPocketttsServerFreePrivateOffline")
-                            : localizeUi("ui.connections.connectioneditor.xaiGrokVoiceSynthesis")
+                            : src.id === "audio_cpp"
+                              ? localizeUi("ui.connections.connectioneditor.audioCppLocalVoiceCloning")
+                              : src.id === "fish_audio"
+                                ? localizeUi("ui.connections.connectioneditor.fishAudioCloudVoiceCloning")
+                                : src.id === "sglang_omni"
+                                  ? localizeUi("ui.connections.connectioneditor.sglangOmniStreamingHiggsTts")
+                                  : localizeUi("ui.connections.connectioneditor.xaiGrokVoiceSynthesis")
                     }
                   />
                 ))}

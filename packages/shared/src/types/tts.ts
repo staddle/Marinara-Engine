@@ -1,6 +1,15 @@
 import { z } from "zod";
 
-export const ttsSourceSchema = z.enum(["openai", "elevenlabs", "pockettts", "xai", "builtin"]);
+export const ttsSourceSchema = z.enum([
+  "openai",
+  "elevenlabs",
+  "pockettts",
+  "xai",
+  "builtin",
+  "audio_cpp",
+  "fish_audio",
+  "sglang_omni",
+]);
 export type TTSSource = z.infer<typeof ttsSourceSchema>;
 
 export const TTS_SOURCE_DEFAULTS: Record<TTSSource, { baseUrl: string; model: string }> = {
@@ -25,8 +34,31 @@ export const TTS_SOURCE_DEFAULTS: Record<TTSSource, { baseUrl: string; model: st
     baseUrl: "",
     model: "kokoro-82m",
   },
+  // audio.cpp: a local OpenAI-compatible server that clones a voice from a reference clip on its own disk.
+  audio_cpp: {
+    baseUrl: "http://localhost:8081/v1",
+    model: "fish_audio",
+  },
+  fish_audio: {
+    baseUrl: "https://api.fish.audio",
+    model: "s2-pro",
+  },
+  // SGLang-Omni serving Higgs TTS; it can also stream raw PCM for sub-second first audio.
+  sglang_omni: {
+    baseUrl: "http://localhost:8000",
+    model: "bosonai/higgs-audio-v3-tts-4b",
+  },
 };
-export const TTS_SOURCES: readonly TTSSource[] = ["openai", "elevenlabs", "pockettts", "xai", "builtin"];
+export const TTS_SOURCES: readonly TTSSource[] = [
+  "openai",
+  "elevenlabs",
+  "pockettts",
+  "xai",
+  "builtin",
+  "audio_cpp",
+  "fish_audio",
+  "sglang_omni",
+];
 
 /**
  * A picker value for a source the TTS card's own settings speak with, not an Audio connection: the Voice job's
@@ -67,6 +99,18 @@ export function resolveTtsRequestTimeoutMs(value: unknown): number {
   if (typeof value !== "number" || !Number.isFinite(value)) return TTS_REQUEST_TIMEOUT_MS.default;
   const { min, max } = TTS_REQUEST_TIMEOUT_MS;
   return Math.min(max, Math.max(min, Math.round(value / 1000) * 1000));
+}
+
+/**
+ * Sentinel voice ID selectable in any OpenAI-compatible voice picker (single voice, a
+ * character assignment, the narrator voice, or an NPC default pool). Wherever it is
+ * selected, that line is synthesized from the configured reference clip instead of a
+ * provider-listed voice.
+ */
+export const TTS_CLONE_VOICE_ID = "__voice_clone__";
+
+export function isTTSCloneVoice(voice: string | null | undefined): boolean {
+  return voice === TTS_CLONE_VOICE_ID;
 }
 
 export const ttsConversationCallAudioInputModeSchema = z.enum(["system", "auto", "transcribe", "local_whisper"]);
@@ -209,6 +253,16 @@ const ttsConfigBaseSchema = z.object({
   elevenLabsGameMusic: z.boolean().default(false),
   voiceMode: ttsVoiceModeSchema.default("single"),
   voiceAssignments: z.array(ttsVoiceAssignmentSchema).default([]),
+  /** Voice cloning: transcript of the reference clip's speech, sent to the provider as ref_text. */
+  cloneReferenceText: z.string().max(4000).default(""),
+  /** Voice cloning: server-stored filename of the uploaded reference clip (see /api/tts/clone-reference). */
+  cloneReferenceAudioFile: z.string().default(""),
+  /** Voice cloning: original filename of the uploaded reference clip, for display. */
+  cloneReferenceAudioName: z.string().default(""),
+  /** audio.cpp only: server-side path to the reference clip, e.g. "voice\\name.wav". Reuses cloneReferenceText as its transcript. */
+  audioCppVoiceRefPath: z.string().default(""),
+  /** Fish Audio only: id of a pre-uploaded/managed voice model, sent as reference_id. */
+  fishAudioReferenceId: z.string().default(""),
   narratorVoiceEnabled: z.boolean().default(false),
   narratorVoice: z.string().default(""),
   /**
@@ -277,6 +331,11 @@ export const ttsSourceProfileSchema = ttsConfigBaseSchema.pick({
   elevenLabsGameMusic: true,
   voiceMode: true,
   voiceAssignments: true,
+  cloneReferenceText: true,
+  cloneReferenceAudioFile: true,
+  cloneReferenceAudioName: true,
+  audioCppVoiceRefPath: true,
+  fishAudioReferenceId: true,
   narratorVoiceEnabled: true,
   narratorVoice: true,
   narratorSource: true,
@@ -295,6 +354,9 @@ export const ttsSourceProfilesSchema = z
     pockettts: ttsSourceProfileSchema.optional(),
     xai: ttsSourceProfileSchema.optional(),
     builtin: ttsSourceProfileSchema.optional(),
+    audio_cpp: ttsSourceProfileSchema.optional(),
+    fish_audio: ttsSourceProfileSchema.optional(),
+    sglang_omni: ttsSourceProfileSchema.optional(),
   })
   .prefault({});
 export type TTSSourceProfiles = z.infer<typeof ttsSourceProfilesSchema>;
@@ -363,6 +425,11 @@ export function ttsSourceProfileFromConfig(config: TTSConfig): TTSSourceProfile 
     elevenLabsGameMusic: config.elevenLabsGameMusic,
     voiceMode: config.voiceMode,
     voiceAssignments: config.voiceAssignments,
+    cloneReferenceText: config.cloneReferenceText,
+    cloneReferenceAudioFile: config.cloneReferenceAudioFile,
+    cloneReferenceAudioName: config.cloneReferenceAudioName,
+    audioCppVoiceRefPath: config.audioCppVoiceRefPath,
+    fishAudioReferenceId: config.fishAudioReferenceId,
     narratorVoiceEnabled: config.narratorVoiceEnabled,
     narratorVoice: config.narratorVoice,
     narratorSource: config.narratorSource,

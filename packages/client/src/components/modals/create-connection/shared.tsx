@@ -66,12 +66,14 @@ export type MediaBackend = {
 export const OWN_SPEECH_SERVER = "audio:openai";
 /** Voice, decision and music sources with no chat service of their own; OpenAI, xAI, OpenRouter… set up through theirs. */
 export const JOB_BACKENDS: MediaBackend[] = [
-  ...AUDIO_SOURCE_OPTIONS.filter((source) => source.id === "elevenlabs" || source.id === "pockettts").map((source) => ({
+  ...AUDIO_SOURCE_OPTIONS.filter((source) =>
+    ["elevenlabs", "pockettts", "audio_cpp", "fish_audio", "sglang_omni"].includes(source.id),
+  ).map((source) => ({
     id: `audio:${source.id}` as const,
     source: source.id,
     name: source.name,
     defaultBaseUrl: source.defaultBaseUrl,
-    requiresApiKey: source.id === "elevenlabs",
+    requiresApiKey: source.id === "elevenlabs" || source.id === "fish_audio",
     image: false,
     video: false,
     job: "voice" as const,

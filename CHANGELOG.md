@@ -4,6 +4,12 @@ This file is the release-notes source of truth for Marinara Engine. Reuse these 
 
 ## [Unreleased]
 
+- Text to Speech can read a reply aloud while it is still being written: each finished sentence is spoken as it arrives instead of after the whole reply, in Roleplay and Conversation alike. Dialogue-only reading, the Roleplay speaker extractor and the visual-novel layout still wait for the finished reply.
+- New voice services for the **Voice** job: **audio.cpp** and **Fish Audio**, which clone a voice from a reference clip or a Fish Audio voice ID, and **SGLang Omni (Higgs TTS)**, which streams its audio so a line starts playing before it is finished. An OpenAI-compatible server that clones voices can read with **🎙️ Voice Cloning (reference clip)**, using a clip and transcript uploaded in **Voice settings**. Reference clips are included in backups.
+- Voice calls from the message box: with a **Speech to text** server set up, Roleplay and Conversation show a push-to-talk button and a call button, without the Calls package. A call listens for your turn, can hold a camera frame up to the character, and always reads replies aloud, whatever the auto-play switches say. A hold-to-talk button works even while the microphone is muted, and **Call pause tolerance** (default 1.7 s) sets how long you can pause mid-sentence before your turn is sent. The **Speech to text** settings now show without Calls, and a server saved under the earlier separate setting is moved over.
+- Conversation chats show the **Haptic Feedback** settings when their **Haptics** command is on. Before, the command could be turned on, but the settings it needs never appeared.
+- The local embedding model that Memory Recall falls back to without an embedding connection now stops loading after 20 seconds. Before, a broken download or a slow connection could hold up a reply for minutes before its request reached the model.
+
 ## [2.5.3] - 2026-11-28
 
 ### Before you update

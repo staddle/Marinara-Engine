@@ -1,7 +1,20 @@
 // TTS Configuration Card (Connections Panel)
 import { saveBlobToDevice } from "../../../lib/file-download";
 import { useState, useEffect, useId, useMemo, useRef } from "react";
-import { Volume2, Check, RefreshCw, Play, Square, Plus, X, Download, UserRound, AlertTriangle } from "lucide-react";
+import {
+  Volume2,
+  Check,
+  RefreshCw,
+  Play,
+  Square,
+  Plus,
+  X,
+  Download,
+  UserRound,
+  AlertTriangle,
+  Upload,
+  Mic,
+} from "lucide-react";
 import { cn } from "../../../lib/utils";
 import { toast } from "sonner";
 import { i18n } from "../../../localization/i18n";
@@ -12,6 +25,8 @@ import {
   useTTSSourceVoices,
   useTTSVoices,
   useVoiceJobMoved,
+  useUploadTTSCloneReference,
+  useDeleteTTSCloneReference,
 } from "../../../hooks/use-tts";
 import { useBuiltinTts } from "../../../hooks/use-builtin-tts";
 import { useCharacters, usePersonas } from "../../../hooks/use-characters";
@@ -46,6 +61,8 @@ import {
   TTS_DIALOGUE_PAUSE_MIN_SECONDS,
   TTS_REQUEST_TIMEOUT_MS,
   TTS_SOURCE_CONNECTION_PREFIX,
+  TTS_CLONE_VOICE_ID,
+  isTTSCloneVoice,
   isChatProvider,
   ttsSourceOfConnectionId,
 } from "@marinara-engine/shared";
@@ -121,6 +138,24 @@ const TTS_SOURCE_DEFAULTS: Record<TTSSource, { label: string; baseUrl: string; m
     baseUrl: "",
     model: "kokoro-82m",
     voice: "af_heart",
+  },
+  audio_cpp: {
+    label: "audio.cpp",
+    baseUrl: "http://localhost:8081/v1",
+    model: "fish_audio",
+    voice: "",
+  },
+  fish_audio: {
+    label: "Fish Audio",
+    baseUrl: "https://api.fish.audio",
+    model: "s2-pro",
+    voice: "",
+  },
+  sglang_omni: {
+    label: "SGLang Omni (Higgs TTS)",
+    baseUrl: "http://localhost:8000",
+    model: "bosonai/higgs-audio-v3-tts-4b",
+    voice: "default",
   },
 };
 
@@ -234,6 +269,12 @@ function addSavedVoiceOption(options: VoiceOption[], voiceId: string): VoiceOpti
   return [...options, { id, name: id, category: "saved" }];
 }
 
+const CLONE_VOICE_OPTION: VoiceOption = {
+  id: TTS_CLONE_VOICE_ID,
+  name: "🎙️ Voice Cloning (reference clip)",
+  category: "clone",
+};
+
 /** The provider's voices (ElevenLabs falls back to its defaults) plus saved voices the list lacks. */
 export function buildTTSVoiceOptions(
   voicesData: TTSVoicesResponse | undefined,
@@ -248,6 +289,7 @@ export function buildTTSVoiceOptions(
 }
 
 function formatVoiceOptionLabel(option: VoiceOption): string {
+  if (option.id === TTS_CLONE_VOICE_ID) return option.name;
   if (option.category === "saved") return `${option.id} (saved; not in current voice list)`;
   return option.name === option.id ? option.id : `${option.name} (${option.id})`;
 }
@@ -699,6 +741,8 @@ export function TTSConfigCard(_props: { defaultExpanded?: boolean } = {}) {
   const { data: characters } = useCharacters();
   const { data: personas } = usePersonas();
   const { data: connections } = useConnections();
+  const uploadCloneReference = useUploadTTSCloneReference();
+  const deleteCloneReference = useDeleteTTSCloneReference();
 
   // Local draft state
   const [enabled, setEnabled] = useState(false);
@@ -711,6 +755,12 @@ export function TTSConfigCard(_props: { defaultExpanded?: boolean } = {}) {
   const [voice, setVoice] = useState("alloy");
   const [voiceMode, setVoiceMode] = useState<TTSVoiceMode>("single");
   const [voiceAssignments, setVoiceAssignments] = useState<TTSVoiceAssignment[]>([]);
+  const [cloneReferenceText, setCloneReferenceText] = useState("");
+  const [cloneReferenceAudioFile, setCloneReferenceAudioFile] = useState("");
+  const [cloneReferenceAudioName, setCloneReferenceAudioName] = useState("");
+  const [uploadingCloneReference, setUploadingCloneReference] = useState(false);
+  const [audioCppVoiceRefPath, setAudioCppVoiceRefPath] = useState("");
+  const [fishAudioReferenceId, setFishAudioReferenceId] = useState("");
   const [narratorVoiceEnabled, setNarratorVoiceEnabled] = useState(false);
   const [narratorVoice, setNarratorVoice] = useState("");
   /** The narrator's own source (#9970): "" for the character voices' source, an Audio connection or the built-in model. */
@@ -836,6 +886,11 @@ export function TTSConfigCard(_props: { defaultExpanded?: boolean } = {}) {
     setVoice(savedConfig.voice);
     setVoiceMode(savedConfig.voiceMode ?? "single");
     setVoiceAssignments(savedConfig.voiceAssignments ?? []);
+    setCloneReferenceText(savedConfig.cloneReferenceText ?? "");
+    setCloneReferenceAudioFile(savedConfig.cloneReferenceAudioFile ?? "");
+    setCloneReferenceAudioName(savedConfig.cloneReferenceAudioName ?? "");
+    setAudioCppVoiceRefPath(savedConfig.audioCppVoiceRefPath ?? "");
+    setFishAudioReferenceId(savedConfig.fishAudioReferenceId ?? "");
     setNarratorVoiceEnabled(savedConfig.narratorVoiceEnabled ?? false);
     setNarratorVoice(savedConfig.narratorVoice ?? "");
     setNarratorSource(savedConfig.narratorSource ?? "");
@@ -930,6 +985,11 @@ export function TTSConfigCard(_props: { defaultExpanded?: boolean } = {}) {
     voice,
     voiceMode,
     voiceAssignments,
+    cloneReferenceText,
+    cloneReferenceAudioFile,
+    cloneReferenceAudioName,
+    audioCppVoiceRefPath,
+    fishAudioReferenceId,
     narratorVoiceEnabled,
     narratorVoice,
     narratorSource,
@@ -1013,6 +1073,39 @@ export function TTSConfigCard(_props: { defaultExpanded?: boolean } = {}) {
     }, 600);
   };
 
+  const handleCloneReferenceUpload = async (file: File) => {
+    const previousFile = cloneReferenceAudioFile;
+    setUploadingCloneReference(true);
+    try {
+      const result = await uploadCloneReference.mutateAsync(file);
+      setCloneReferenceAudioFile(result.file);
+      setCloneReferenceAudioName(result.name);
+      mark({ cloneReferenceAudioFile: result.file, cloneReferenceAudioName: result.name });
+      if (previousFile) {
+        void deleteCloneReference.mutateAsync(previousFile).catch(() => {});
+      }
+    } catch {
+      toast.error(localizeUi("ui.panels.ttsconfigcard.failedToUploadReferenceClip"));
+    } finally {
+      setUploadingCloneReference(false);
+    }
+  };
+
+  const handleCloneReferenceRemove = () => {
+    const previousFile = cloneReferenceAudioFile;
+    setCloneReferenceAudioFile("");
+    setCloneReferenceAudioName("");
+    mark({ cloneReferenceAudioFile: "", cloneReferenceAudioName: "" });
+    if (previousFile) {
+      void deleteCloneReference.mutateAsync(previousFile).catch(() => {});
+    }
+  };
+
+  const handleCloneReferenceTextChange = (value: string) => {
+    setCloneReferenceText(value);
+    mark({ cloneReferenceText: value });
+  };
+
   const handlePreview = () => {
     if (ttsState === "playing" || ttsState === "loading" || ttsState === "blocked") {
       ttsService.stop();
@@ -1025,6 +1118,10 @@ export function TTSConfigCard(_props: { defaultExpanded?: boolean } = {}) {
         payload.voice || payload.voiceAssignments.find((assignment) => assignment.voice)?.voice || "";
       if (payload.source === "elevenlabs" && !previewVoice) {
         toast.error(localizeUi("ui.panels.ttsconfigcard.selectAnElevenlabsVoiceBeforePreviewing"));
+        return;
+      }
+      if (payload.source === "openai" && isTTSCloneVoice(previewVoice) && !payload.cloneReferenceAudioFile) {
+        toast.error(localizeUi("ui.panels.ttsconfigcard.uploadAReferenceClipBeforePreviewingVoiceCloning"));
         return;
       }
 
@@ -1097,17 +1194,19 @@ export function TTSConfigCard(_props: { defaultExpanded?: boolean } = {}) {
     }
   };
 
-  const voiceOptions = useMemo(
-    () =>
-      buildTTSVoiceOptions(voicesData, source, [
-        voice,
-        narratorVoice,
-        ...voiceAssignments.map((assignment) => assignment.voice),
-        ...npcDefaultMaleVoices,
-        ...npcDefaultFemaleVoices,
-      ]),
-    [narratorVoice, npcDefaultFemaleVoices, npcDefaultMaleVoices, source, voice, voiceAssignments, voicesData],
-  );
+  const voiceOptions = useMemo(() => {
+    const options = buildTTSVoiceOptions(voicesData, source, [
+      voice,
+      narratorVoice,
+      ...voiceAssignments.map((assignment) => assignment.voice),
+      ...npcDefaultMaleVoices,
+      ...npcDefaultFemaleVoices,
+    ]);
+    // OpenAI-compatible servers can clone from a reference clip; offer that first, once.
+    return source === "openai"
+      ? [CLONE_VOICE_OPTION, ...options.filter((option) => option.id !== TTS_CLONE_VOICE_ID)]
+      : options;
+  }, [narratorVoice, npcDefaultFemaleVoices, npcDefaultMaleVoices, source, voice, voiceAssignments, voicesData]);
   const voicesErrorMessage = voicesError
     ? getTtsRequestErrorMessage(voicesRequestError, localizeUi("ui.panels.ttsconfigcard.couldNotRefreshVoices"))
     : null;
@@ -1223,6 +1322,15 @@ export function TTSConfigCard(_props: { defaultExpanded?: boolean } = {}) {
     characterOptions.length > 0 && characterOptions.every((option) => assignedCharacterIds.has(option.id));
   const selectedSource = TTS_SOURCE_DEFAULTS[source];
   const previewVoice = voice || voiceAssignments.find((assignment) => assignment.voice)?.voice || "";
+  const previewIsClone = source === "openai" && isTTSCloneVoice(previewVoice);
+  const cloneSelectedAnywhere =
+    source === "openai" &&
+    (isTTSCloneVoice(voice) ||
+      voiceAssignments.some((assignment) => isTTSCloneVoice(assignment.voice)) ||
+      (narratorVoiceEnabled && isTTSCloneVoice(narratorVoice)) ||
+      (npcDefaultVoicesEnabled &&
+        (npcDefaultMaleVoices.some((v) => isTTSCloneVoice(v)) ||
+          npcDefaultFemaleVoices.some((v) => isTTSCloneVoice(v)))));
   const speedMin = source === "elevenlabs" || source === "xai" ? 0.7 : 0.25;
   const speedMax = source === "elevenlabs" ? 1.2 : source === "xai" ? 1.5 : 4.0;
   const speedUnavailable = source === "elevenlabs" && !elevenLabsModelSupportsSpeed(model);
@@ -1239,15 +1347,21 @@ export function TTSConfigCard(_props: { defaultExpanded?: boolean } = {}) {
       ? `Speed — ${speedSliderValue.toFixed(2)}× (clamped from ${speed.toFixed(2)}×)`
       : `Speed — ${speed.toFixed(2)}×`;
   const previewDisabled =
-    !enabled || ttsState === "loading" || selectedConnectionMissing || (source === "elevenlabs" && !previewVoice);
+    !enabled ||
+    ttsState === "loading" ||
+    selectedConnectionMissing ||
+    (source === "elevenlabs" && !previewVoice) ||
+    (previewIsClone && !cloneReferenceAudioFile);
   const previewTitle =
     source === "elevenlabs" && !previewVoice
       ? "Select an ElevenLabs voice first"
-      : !enabled
-        ? "Enable TTS first"
-        : ttsState === "playing" || ttsState === "blocked"
-          ? "Stop preview"
-          : "Preview voice";
+      : previewIsClone && !cloneReferenceAudioFile
+        ? "Upload a reference clip first"
+        : !enabled
+          ? "Enable TTS first"
+          : ttsState === "playing" || ttsState === "blocked"
+            ? "Stop preview"
+            : "Preview voice";
   const updateVoiceAssignments = (nextAssignments: TTSVoiceAssignment[]) => {
     setVoiceAssignments(nextAssignments);
     mark({ voiceAssignments: nextAssignments });
@@ -1280,7 +1394,7 @@ export function TTSConfigCard(_props: { defaultExpanded?: boolean } = {}) {
     const nextAssignment: TTSVoiceAssignment = {
       characterId: nextCharacter?.id ?? "",
       characterName: nextCharacter?.name ?? "",
-      voice: voiceOptions[0]?.id ?? voice,
+      voice: voiceOptions.find((option) => !isTTSCloneVoice(option.id))?.id ?? voice,
     };
     updateVoiceAssignments([...voiceAssignments, nextAssignment]);
   };
@@ -1360,6 +1474,118 @@ export function TTSConfigCard(_props: { defaultExpanded?: boolean } = {}) {
 
   return (
     <div data-component="TTSConfigCard" className="space-y-4">
+      {(cloneSelectedAnywhere || source === "sglang_omni") && (
+        <FieldRow
+          label={localizeUi("ui.panels.ttsconfigcard.referenceClip")}
+          help={
+            source === "sglang_omni"
+              ? localizeUi("ui.panels.ttsconfigcard.optionalUploadAReferenceClipToCloneThatVoice")
+              : localizeUi("ui.panels.ttsconfigcard.uploadAShortReferenceClipOfTheVoiceTo")
+          }
+        >
+          <div className="space-y-2">
+            <div className="flex items-center gap-2">
+              <label
+                className={cn(
+                  "mari-chrome-control flex flex-1 cursor-pointer items-center justify-center gap-1.5 text-xs",
+                  uploadingCloneReference && "pointer-events-none opacity-60",
+                )}
+              >
+                {uploadingCloneReference ? <Spinner size="sm" /> : <Upload size="0.75rem" />}
+                {cloneReferenceAudioName
+                  ? localizeUi("ui.panels.ttsconfigcard.replaceClip")
+                  : localizeUi("ui.panels.ttsconfigcard.uploadClip")}
+                <input
+                  type="file"
+                  accept="audio/*,.wav,.mp3,.ogg,.flac,.m4a,.webm"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    if (file) void handleCloneReferenceUpload(file);
+                  }}
+                />
+              </label>
+              {cloneReferenceAudioFile && (
+                <button
+                  type="button"
+                  onClick={handleCloneReferenceRemove}
+                  className="mari-chrome-control mari-chrome-control--small shrink-0 text-xs"
+                  title={localizeUi("ui.panels.ttsconfigcard.removeReferenceClip")}
+                >
+                  <X size="0.75rem" />
+                </button>
+              )}
+            </div>
+            {cloneReferenceAudioName ? (
+              <div className="flex items-center gap-1.5 rounded-lg bg-black/10 px-2.5 py-1.5 text-[0.6875rem] text-[var(--muted-foreground)]">
+                <Mic size="0.75rem" className="shrink-0 text-sky-400" />
+                <span className="truncate">{cloneReferenceAudioName}</span>
+              </div>
+            ) : (
+              <p className="rounded-lg border border-dashed border-[var(--border)] px-2.5 py-2 text-[0.625rem] leading-relaxed text-[var(--muted-foreground)]">
+                {localizeUi("ui.panels.ttsconfigcard.noReferenceClipUploadedYet")}
+              </p>
+            )}
+          </div>
+        </FieldRow>
+      )}
+
+      {source === "audio_cpp" && (
+        <FieldRow
+          label={localizeUi("ui.panels.ttsconfigcard.voiceReferencePath")}
+          help={localizeUi("ui.panels.ttsconfigcard.theServerSidePathToTheReferenceClipOnYour")}
+        >
+          <input
+            value={audioCppVoiceRefPath}
+            onChange={(e) => {
+              setAudioCppVoiceRefPath(e.target.value);
+              mark({ audioCppVoiceRefPath: e.target.value });
+            }}
+            className={cn(SETTINGS_CHROME_FIELD_CLASS, "font-mono")}
+            placeholder={localizeUi("ui.panels.ttsconfigcard.voiceNameWav")}
+          />
+        </FieldRow>
+      )}
+
+      {source === "fish_audio" && (
+        <FieldRow
+          label={localizeUi("ui.panels.ttsconfigcard.voiceReferenceId")}
+          help={localizeUi("ui.panels.ttsconfigcard.theReferenceIdOfAVoiceAlreadyUploadedTo")}
+        >
+          <input
+            value={fishAudioReferenceId}
+            onChange={(e) => {
+              setFishAudioReferenceId(e.target.value);
+              mark({ fishAudioReferenceId: e.target.value });
+            }}
+            className={cn(SETTINGS_CHROME_FIELD_CLASS, "font-mono")}
+            placeholder={localizeUi("ui.panels.ttsconfigcard.ce0fc6c205384fa49ddeb45e6d186c4d")}
+          />
+        </FieldRow>
+      )}
+
+      {(cloneSelectedAnywhere || source === "audio_cpp" || source === "sglang_omni") && (
+        <FieldRow
+          label={localizeUi("ui.panels.ttsconfigcard.referenceTranscript")}
+          help={localizeUi("ui.panels.ttsconfigcard.theExactWordsSpokenInTheReferenceClipSent")}
+        >
+          <textarea
+            value={cloneReferenceText}
+            onChange={(e) => handleCloneReferenceTextChange(e.target.value)}
+            rows={3}
+            className={cn(SETTINGS_CHROME_FIELD_CLASS, "resize-y")}
+            placeholder={localizeUi("ui.panels.ttsconfigcard.transcriptOfWhatIsSaidInTheReferenceClip")}
+          />
+        </FieldRow>
+      )}
+
+      {cloneSelectedAnywhere && (
+        <p className="rounded-lg border border-dashed border-sky-400/20 bg-sky-400/5 px-2.5 py-2 text-[0.625rem] leading-relaxed text-[var(--muted-foreground)]">
+          {localizeUi("ui.panels.ttsconfigcard.voiceCloningSharesOneReferenceClipAndTranscriptSelecting")}
+        </p>
+      )}
+
       <TtsSectionTitle>{localizeUi("connections.jobSettings.whoSpeaks")}</TtsSectionTitle>
       <FieldRow
         label={localizeUi("ui.panels.ttsconfigcard.allCharactersVoice")}
